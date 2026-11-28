@@ -3,16 +3,19 @@ import { Suspense } from 'react'
 import { AppShell } from '@/components/layout'
 import { LoadingSpinner } from '@/components/ui'
 import {
+  ConsoleOverview,
+  ConsoleStrategies,
+  ConsoleTrading,
+  ConsoleData,
+  ConsoleResearch,
+  ConsoleRisk,
   Monitor,
-  Strategies,
   Reconcile,
   Backtests,
   Reports,
   Chat,
   Audit,
   Replay,
-  Data,
-  Research,
   ResearchData,
   ResearchBacktests,
   PortfolioAllocation,
@@ -36,13 +39,18 @@ function App() {
       <div key={location.pathname} className="animate-page-enter">
         <Suspense fallback={<PageFallback />}>
           <Routes>
-            <Route path="/" element={<Navigate to="/monitor" replace />} />
+            <Route path="/" element={<Navigate to="/overview" replace />} />
+            <Route path="/overview" element={<ConsoleOverview />} />
+            <Route path="/strategies" element={<ConsoleStrategies />} />
+            <Route path="/trading" element={<ConsoleTrading />} />
+            <Route path="/data" element={<ConsoleData />} />
+            <Route path="/research" element={<ConsoleResearch />} />
+            <Route path="/risk" element={<ConsoleRisk />} />
+
+            {/* Existing working surfaces remain available until the next migration stage. */}
             <Route path="/monitor" element={<Monitor />} />
-            <Route path="/data" element={<Data />} />
-            <Route path="/research" element={<Research />} />
             <Route path="/research/data" element={<ResearchData />} />
             <Route path="/research/backtests" element={<ResearchBacktests />} />
-            <Route path="/strategies" element={<Strategies />} />
             <Route path="/orders" element={<Orders />} />
             <Route path="/reconcile" element={<Reconcile />} />
             <Route path="/backtests" element={<Backtests />} />

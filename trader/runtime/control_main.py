@@ -200,6 +200,7 @@ async def lifespan(app):
         )
         app.state.trading_service = QueuedTradingControl(service, readiness)
         app.state.readiness_provider = readiness
+        app.state.console_lease_reader = lease_reader
         app.state.sessions = sessions
         app.state.research_store = research
 
@@ -247,9 +248,11 @@ async def lifespan(app):
     except Exception:
         app.state.trading_service = None
         app.state.readiness_provider = None
+        app.state.console_lease_reader = None
     try:
         yield
     finally:
+        app.state.console_lease_reader = None
         if task:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

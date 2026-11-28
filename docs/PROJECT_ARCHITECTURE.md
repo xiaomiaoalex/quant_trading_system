@@ -1251,3 +1251,21 @@ flowchart TB
   commit+digest+environment 绑定为显式门禁。
 - 前端 `npm run test:coverage` 与 `npm run build` 作为 CI 证据和版本化 `dist` artifact；
   本专项不新增公开前端托管服务，运行时托管路径仍是后续独立工作。
+
+### 8.7 真实只读管理工作台（2026-11-22）
+
+六域为运行总览、策略、交易与资产、数据管理、研究与回测、风险控制。前端沿用 React、
+Router、TanStack Query、Zod 与现有组件体系；旧的可工作路由保留到迁移阶段，但新导航和
+旧深链接可达的退休策略生命周期写入口已移除。旧部署深链接落到迁移说明，不发起 load/start
+等请求。总览、资产和风险显示真实账户/对账/阻断事实；数据与研究继续独立使用，不依赖交易
+ready。Control 本地准入配置与 Execution 实际配置分别标注，Preview 部署用途与 Demo/Live
+执行环境不互相推断。
+
+Execution 是运行事实的唯一发布者。`TradingRuntime._publish_runtime_state()` 仅在持有当前
+租约时写入 owner、token、观测时间、策略身份及安全配置摘要；策略配置摘要来自 worker 装配
+边界捕获的规范化配置，不从 plugin 对象可变状态反推。Control 的
+`GET /v1/console/runtime-facts` 读取该状态，并通过只读 lease reader 独立比对有效租约；
+不调用 renew，不新增写观察旁路。部署用途与执行环境只采用 Execution 发布的可信值，
+Control 自身 release/BINANCE_ENV 仅作为非秘密发布信息另列。资产页把本地账本、外部冻结、
+交易所余额观察与未解释差异分开呈现，订单 drift 不替代余额差异。该链路不改变订单 CAS、
+去重、租约续期与风控 fail-closed 不变量；旧实例、重启、租约变化或检查失败均显示未知/过期。

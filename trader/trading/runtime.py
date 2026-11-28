@@ -9,7 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import enum
+import hashlib
+import json
 import logging
+from dataclasses import asdict, is_dataclass
+from decimal import Decimal
 from typing import Any, Awaitable, Callable
 
 from trader.trading.models import (
@@ -24,6 +29,32 @@ from trader.trading.risk import RiskPolicy
 from trader.trading.service import TradingService
 
 logger = logging.getLogger(__name__)
+
+
+def _json_value(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, enum.Enum):
+        return str(value.value)
+    if is_dataclass(value) and not isinstance(value, type):
+        return _json_value(asdict(value))
+    if isinstance(value, dict):
+        return {str(key): _json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_value(item) for item in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return f"{type(value).__module__}.{type(value).__qualname__}"
+
+
+def _safe_digest(value: Any) -> str:
+    """Canonical digest that never lets observation serialization break trading."""
+    try:
+        normalized = _json_value(value)
+        canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError, ArithmeticError, RecursionError):
+        raise ValueError("UNPROVABLE_CONFIG_IDENTITY") from None
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 class _OwnedExchange:
@@ -126,6 +157,9 @@ class TradingRuntime:
         self.private_session = None
         self._private_started = False
         self.strategy_runner = None
+        self.strategy_config_identity: dict[str, Any] | None = None
+        self.execution_environment: str | None = None
+        self.deployment_role: str | None = None
         self.allowed_symbols = (
             {symbol.upper() for symbol in allowed_symbols} if allowed_symbols else None
         )
@@ -484,12 +518,25 @@ class TradingRuntime:
     async def _publish_runtime_state(self) -> None:
         if self.lease_token is None:
             return
+        strategy_config_digest = None
+        if self.strategy_runner is not None and self.strategy_config_identity is not None:
+            try:
+                strategy_config_digest = _safe_digest(self.strategy_config_identity)
+            except (TypeError, ValueError, ArithmeticError, RecursionError):
+                logger.warning("Unable to publish strategy configuration digest")
         runtime_state = {
             "owner": self.owner,
             "token": self.lease_token,
             "ready": self.ready,
             "at_ms": self.clock(),
+            "observed_at_ms": self.clock(),
             "reasons": list(self.last_reasons),
+            "config": {
+                "strategy_config_sha256": strategy_config_digest,
+                "risk_policy_sha256": _safe_digest(self.policy),
+            },
+            "execution_environment": self.execution_environment,
+            "deployment_role": self.deployment_role,
         }
         strategy = self._strategy_metadata()
         if strategy is not None:

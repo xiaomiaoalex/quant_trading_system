@@ -100,6 +100,7 @@
    "test_committee_reviewers.py",
    "test_committee_specialists.py",
    "test_connector_streams_extended.py",
+   "test_console_read_foundation_independent.py",
    "test_cost_stress_tester.py",
    "test_crypto_market_rule_plugin.py",
    "test_crypto_risk_audit_summary.py",

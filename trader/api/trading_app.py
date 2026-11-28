@@ -14,6 +14,7 @@ from trader.api.auth import AuthSettings, SessionMiddleware
 from trader.api.routes import (
     audit,
     chat,
+    console_foundation,
     control_views,
     data_catalog,
     data_history,
@@ -62,6 +63,7 @@ def create_trading_app(
     app.add_middleware(SessionMiddleware)
     app.include_router(health.router)
     app.include_router(trading.router)
+    app.include_router(console_foundation.router)
     app.include_router(control_views.router)
     # Non-execution surfaces migrated from the retired process: durable
     # research/data/performance reads, operator audit and chat authoring, and

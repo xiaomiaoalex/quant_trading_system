@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { LoginGate } from '@/components/auth/LoginGate'
 import { authAPI } from '@/api'
@@ -13,6 +14,17 @@ vi.mock('@/api', () => ({
 const mockedMe = vi.mocked(authAPI.me)
 const mockedLogin = vi.mocked(authAPI.login)
 
+function renderGate() {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <LoginGate>
+        <div>console</div>
+      </LoginGate>
+    </QueryClientProvider>,
+  )
+}
+
 describe('LoginGate', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -20,11 +32,7 @@ describe('LoginGate', () => {
 
   it('renders children when the session is valid', async () => {
     mockedMe.mockResolvedValue({ actor: 'owner', csrf_token: 'restored-token' })
-    render(
-      <LoginGate>
-        <div>console</div>
-      </LoginGate>,
-    )
+    renderGate()
     expect(await screen.findByText('console')).toBeTruthy()
   })
 
@@ -32,11 +40,7 @@ describe('LoginGate', () => {
     mockedMe.mockRejectedValue({ code: 'HTTP_401', message: 'Authentication required' })
     mockedLogin.mockResolvedValue({ actor: 'owner', csrf_token: 'csrf-1' })
 
-    render(
-      <LoginGate>
-        <div>console</div>
-      </LoginGate>,
-    )
+    renderGate()
 
     const password = await screen.findByLabelText('Password')
     fireEvent.change(password, { target: { value: 'correct horse battery staple' } })
@@ -49,11 +53,7 @@ describe('LoginGate', () => {
 
   it('fails closed instead of rendering the console when the API is unavailable', async () => {
     mockedMe.mockRejectedValue({ code: 'NETWORK_ERROR', message: 'Unable to reach server.' })
-    render(
-      <LoginGate>
-        <div>console</div>
-      </LoginGate>,
-    )
+    renderGate()
     expect(await screen.findByText('Unable to reach server.')).toBeTruthy()
     expect(screen.queryByText('console')).toBeNull()
     expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy()

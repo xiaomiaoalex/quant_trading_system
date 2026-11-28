@@ -151,6 +151,9 @@ def build_runtime(
     strategy_id="",
     strategy_warmup_events=0,
     warmup_source=None,
+    strategy_config_identity=None,
+    execution_environment=None,
+    deployment_role=None,
     **options,
 ):
     """Dependency-injected production assembly; tests supply fake venue and stream ports."""
@@ -179,6 +182,13 @@ def build_runtime(
             warmup_source=warmup_source,
             on_block=runtime.block,
         )
+        # Capture the actual assembly config at the boundary. Runtime caches and
+        # plugin state are deliberately excluded from the published identity.
+        runtime.strategy_config_identity = strategy_config_identity
+    if execution_environment:
+        runtime.execution_environment = execution_environment
+    if deployment_role:
+        runtime.deployment_role = deployment_role
     return runtime
 
 
@@ -396,6 +406,7 @@ async def run():
             return observations
 
         plugin = None
+        strategy_config_identity = None
         module = os.getenv("QTS_STRATEGY_MODULE", "")
         if module:
             from trader.trading.research import load_plugin
@@ -403,6 +414,15 @@ async def run():
             config = json.loads(os.getenv("QTS_STRATEGY_CONFIG", "{}"))
             plugin = load_plugin(module, config)
             await plugin.initialize(config)
+            strategy_config_identity = {"module_path": module, "config": config}
+            try:
+                from trader.trading.jobs import freeze_strategy
+
+                strategy_config_identity["code_hash"] = freeze_strategy({"module_path": module})[
+                    "code_hash"
+                ]
+            except Exception:
+                pass
 
         from trader.trading.risk import risk_policy_from_env
 
@@ -424,6 +444,9 @@ async def run():
             strategy_id=module,
             strategy_warmup_events=int(os.getenv("QTS_STRATEGY_WARMUP_EVENTS", "0")),
             warmup_source=warmup_source if plugin is not None else None,
+            strategy_config_identity=strategy_config_identity,
+            execution_environment=str(os.getenv("BINANCE_ENV", "")).strip().lower() or None,
+            deployment_role=str(os.getenv("QTS_DEPLOYMENT_ROLE", "")).strip().upper() or None,
             dr_gate=dr_gate_from_env(),
         )
         started = await runtime.start()

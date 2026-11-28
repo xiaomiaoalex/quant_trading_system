@@ -3876,3 +3876,38 @@ Demo secrets 只注入到需要它们的步骤（E2E/观察/预检/部署），p
 `QTS_ALERT_HEARTBEAT_URL` 显式绑定到 `QTS_EXTERNAL_ALERT_WEBHOOK_URL` /
 `QTS_EXTERNAL_ALERT_HEARTBEAT_URL`（必须 https 且非集群内主机）；`alert-sink` 只保留为
 本地演练路径，Demo 发布不得把外部告警指向它。
+
+### 13.21 真实只读管理工作台运行事实契约（2026-11-22）
+
+`GET /v1/console/runtime-facts` 是 Control Plane 的认证只读投影，只读取 Execution 在
+`state.control["runtime"]` 已发布的事实；它不是写接口，也不接受任意配置名或环境变量查询。
+该端点与公开的 `/health/trading` 保持职责分离：后者继续提供进程/交易阻断原因与发布身份，
+不承载策略或风险配置摘要。
+
+响应字段与约束：
+
+| 字段 | 类型 | 语义 |
+|---|---|---|
+| `deployment_role` | `"PREVIEW" \| "DEMO" \| "LIVE" \| "PRODUCTION" \| "UNKNOWN"` | Execution 发布的可信部署用途，不代表交易环境；缺证据为 UNKNOWN，不硬编码 |
+| `execution_environment` | `"DEMO" \| "LIVE" \| "UNKNOWN"` | 只从 Execution 可信观察读取；Control 自己的 BINANCE_ENV/release 不能替代，未知不得默认 Demo |
+| `account_id` | `string \| null` | Control 配置的账户作用域 |
+| `checked_at` | `string \| null` | Execution 观察到的 UTC 时间；缺失时未知 |
+| `execution.published` | `boolean` | Execution 是否发布过租约保护的 runtime 事实 |
+| `execution.owner` / `execution.lease_token` | `string \| null` | 发布观察时的实例身份与 fencing token |
+| `execution.config.strategy_config_sha256` | `string \| null` | Execution 从自身装配计算的安全摘要 |
+| `execution.config.risk_policy_sha256` | `string \| null` | Execution 从自身有效 `RiskPolicy` 计算的安全摘要 |
+| `execution.strategy` | object \| null | 部署、策略、book、版本、交易对、预热与就绪身份 |
+| `control_admission` | object | 明确标记为 `CONTROL_LOCAL_CONFIG`，不得冒充 Execution 配置 |
+| `release` | object | 非秘密发布身份，仅来自服务端可信配置 |
+
+Execution 在 `TradingRuntime._publish_runtime_state()` 中发布观测；`status=current` 必须同时
+满足 owner/token 非空、观察时间非未来且不超过 30 秒，并由 Control 的只读 lease reader
+独立确认当前有效租约的 owner/token 与观察一致。缺失、失效、切换、无法检查或时间异常均为
+`unknown`/`stale`，不用写入或续租实现查询。
+
+策略摘要在 worker 装配边界从规范化实际配置（模块路径、配置、可证明的源码哈希）计算，
+不从 `plugin.__dict__` 或运行缓存推断；不同参数必须得到不同摘要，同一配置在行情/缓存变化后
+保持不变，无法证明时为 `null`。风险摘要只使用运行中的 `RiskPolicy`。原始环境、凭据、
+完整配置值和任意 key 不进入响应。前端对资产和风险读取必须执行 Zod 边界校验，`external_locked`
+是外部冻结量，不是交易所余额；交易所余额观察和未解释差异必须独立展示。该投影不改变
+订单 CAS、成交去重、租约、风控或账本语义。

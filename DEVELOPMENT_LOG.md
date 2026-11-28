@@ -1624,3 +1624,28 @@
     traceback；`{"runs":[{"results":[]}]}` 仍是 exit 0。
 - 未执行: GitHub Actions 端到端验证（仍需父代理提交后由 CI 跑）；摘要脚本的
   `--fail-on` 默认值仍为 HIGH，与门禁实际口径的差异属于非阻断观察项，不在此轮修改。
+
+## 2026-11-22 真实只读管理工作台基础实现（进行中）
+
+- 新增六域导航与只读页面：运行总览、策略、交易与资产、数据管理、研究与回测、风险控制；
+  旧可工作路由保留到后续迁移阶段，退休策略生命周期按钮和深链接暗调用已移除。
+- 新增认证只读端点 `GET /v1/console/runtime-facts`，只读取 Execution 已发布的租约保护状态；
+  Execution 发布策略/风险安全摘要但不回传原始配置、环境或凭据。
+- 基础验证：后端相关 API/runtime 与 worker assembly 通过；前端 typecheck、定向 Vitest、
+  全量 Vitest 与 build 通过；Ruff check/format 通过。前端 `test:coverage` 因本地缺少
+  `@vitest/coverage-v8` 未能运行，不作为通过证据。
+- 因未修改订单 CAS、成交去重、租约续期或账本持久化行为，本阶段未新增隔离 PostgreSQL 行为测试；
+  已运行根指令 P0 回归。
+
+## 2026-11-23 父级核验后的限定修复
+
+- 运行事实契约改为“有效租约独立校验”：Control 只读 lease reader 比对 owner/token，不使用
+  renew 作为查询；未来观察、超时观察、租约缺失/失效/切换均为 unknown/stale。
+- 部署用途和执行环境只从 Execution 已发布事实读取；Control 的 release/BINANCE_ENV 不再
+  冒充执行环境，缺证据为 UNKNOWN。
+- 策略配置摘要改在 worker 装配边界捕获规范化配置与源码身份，不再哈希 plugin 可变对象；
+  无法证明时保持 unknown。
+- 资产页分离本地账本、外部冻结、交易所余额观察与未解释差异；新增 Zod 边界校验和刷新失败提示。
+- 按现有 lockfile 恢复已声明的 `@vitest/coverage-v8`，未改 package/lockfile/门槛；最终
+  typecheck、lint、coverage 与 build 证据写入阶段 artifacts。
+- 根开发日志继续作为唯一历史文件；先前误建的 `docs/DEVELOPMENT_LOG.md` 已并入此处并删除。
