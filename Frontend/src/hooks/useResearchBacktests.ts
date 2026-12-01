@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { researchAPI } from '@/api'
 import { formatAPIError } from '@/api/client'
 import { isActiveResearchRun } from '@/utils/researchBacktest'
+import { classifyWriteError, type WriteOutcome } from '@/hooks/useHistoryData'
 import type {
   ResearchBacktestCreateRequest,
   ResearchBacktestRun,
@@ -107,7 +108,7 @@ function applyRunToCache(
 }
 
 interface UseSubmitResearchBacktestResult {
-  submit: (request: ResearchBacktestCreateRequest) => Promise<ResearchBacktestRun | null>
+  submit: (request: ResearchBacktestCreateRequest) => Promise<WriteOutcome<ResearchBacktestRun>>
   isPending: boolean
   error: string | null
 }
@@ -123,11 +124,12 @@ export function useSubmitResearchBacktest(): UseSubmitResearchBacktestResult {
   return {
     submit: async (
       request: ResearchBacktestCreateRequest,
-    ): Promise<ResearchBacktestRun | null> => {
+    ): Promise<WriteOutcome<ResearchBacktestRun>> => {
       try {
-        return await mutation.mutateAsync(request)
-      } catch {
-        return null
+        return { kind: 'confirmed', value: await mutation.mutateAsync(request) }
+      } catch (error) {
+        const kind = classifyWriteError(error)
+        return { kind, error: formatAPIError(error) }
       }
     },
     isPending: mutation.isPending,
@@ -136,7 +138,7 @@ export function useSubmitResearchBacktest(): UseSubmitResearchBacktestResult {
 }
 
 interface UseRetryResearchBacktestResult {
-  retry: (runId: string) => Promise<ResearchBacktestRun | null>
+  retry: (runId: string) => Promise<WriteOutcome<ResearchBacktestRun>>
   isPending: boolean
   error: string | null
 }
@@ -150,11 +152,12 @@ export function useRetryResearchBacktest(): UseRetryResearchBacktestResult {
   })
 
   return {
-    retry: async (runId: string): Promise<ResearchBacktestRun | null> => {
+    retry: async (runId: string): Promise<WriteOutcome<ResearchBacktestRun>> => {
       try {
-        return await mutation.mutateAsync(runId)
-      } catch {
-        return null
+        return { kind: 'confirmed', value: await mutation.mutateAsync(runId) }
+      } catch (error) {
+        const kind = classifyWriteError(error)
+        return { kind, error: formatAPIError(error) }
       }
     },
     isPending: mutation.isPending,

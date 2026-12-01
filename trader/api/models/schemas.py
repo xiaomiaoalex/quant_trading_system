@@ -525,6 +525,7 @@ class HistoryJobCreateRequest(BaseModel):
     source: Literal["binance_vision"] = "binance_vision"
     market: Literal["spot"] = "spot"
     interval: Literal["1m"] = "1m"
+    # 兼容旧客户端字段；服务端忽略该值并从认证会话读取真实 actor。
     requested_by: str = "console_user"
 
 

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter, useLocation } from 'react-router-dom'
 import { ResearchData } from '@/pages/ResearchData'
 import { researchAPI } from '@/api'
 import type { ResearchDatasetSummary } from '@/types'
@@ -46,6 +47,25 @@ const dataset: ResearchDatasetSummary = {
   created_at: '2026-10-01T00:00:00Z',
 }
 
+function LocationProbe() {
+  const location = useLocation()
+  return <div data-testid="location">{`${location.pathname}${location.search}`}</div>
+}
+
+function renderPage(entry = '/research/data') {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={[entry]}>
+        <ResearchData />
+        <LocationProbe />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  )
+}
+
 describe('ResearchData page', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -55,14 +75,7 @@ describe('ResearchData page', () => {
   })
 
   it('shows the Research dataset catalog and reuses the archive import capability', async () => {
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    })
-    render(
-      <QueryClientProvider client={queryClient}>
-        <ResearchData />
-      </QueryClientProvider>,
-    )
+    renderPage()
 
     expect(await screen.findByText('Research 数据集目录')).toBeInTheDocument()
     expect(await screen.findByText('ds_catalog')).toBeInTheDocument()
@@ -72,5 +85,51 @@ describe('ResearchData page', () => {
     expect(screen.getByText('历史归档导入')).toBeInTheDocument()
     expect(await screen.findByText('暂无历史任务')).toBeInTheDocument()
     expect(await screen.findByText('暂无数据集')).toBeInTheDocument()
+  })
+
+  it('restores and selects a research dataset from a deep link', async () => {
+    renderPage('/research/data?dataset_id=ds_catalog&run_id=bt_deep')
+
+    expect(await screen.findByText('ds_catalog')).toBeInTheDocument()
+    expect(screen.getByText(/已选择/)).toBeInTheDocument()
+    expect(screen.getByTestId('location').textContent).toBe(
+      '/research/data?dataset_id=ds_catalog&run_id=bt_deep',
+    )
+
+    const backtestLink = screen.getByRole('link', { name: /用该版本回测/ })
+    expect(backtestLink.getAttribute('href')).toBe(
+      '/research/backtests?dataset_id=ds_catalog&run_id=bt_deep',
+    )
+  })
+
+  it('links a succeeded history job to its published research dataset', async () => {
+    vi.mocked(researchAPI.listHistoryJobs).mockResolvedValue([
+      {
+        job_id: 'hjob_1',
+        source: 'binance_vision',
+        market: 'spot',
+        symbol: 'BTCUSDT',
+        interval: '1m',
+        month: '2026-09',
+        status: 'SUCCEEDED',
+        stage: 'PUBLISHED',
+        dataset_id: 'hds_1',
+        research_dataset_id: 'ds_catalog',
+        feature_version: null,
+        rows_processed: 43200,
+        bytes_downloaded: 0,
+        error_code: null,
+        error_reason: null,
+        requested_by: 'owner',
+        attempt: 1,
+      },
+    ])
+
+    renderPage()
+
+    expect(await screen.findByRole('link', { name: /查看已发布研究版本/ })).toHaveAttribute(
+      'href',
+      '/research/data?dataset_id=ds_catalog',
+    )
   })
 })

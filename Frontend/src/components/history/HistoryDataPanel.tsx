@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { clsx } from 'clsx'
 import {
   useCreateHistoryJob,
@@ -12,6 +12,21 @@ import type { HistoryDataset, HistoryJob } from '@/types'
 
 const SUPPORTED_SYMBOLS = ['BTCUSDT', 'ETHUSDT']
 const DEFAULT_MONTH = '2026-09'
+const HISTORY_JOB_LIMIT = 100
+const HISTORY_DATASET_LIMIT = 200
+const MONTH_PATTERN = /^\d{4}-(0[1-9]|1[0-2])$/
+
+function validateArchiveMonth(value: string, now = new Date()): string | null {
+  const trimmed = value.trim()
+  if (!MONTH_PATTERN.test(trimmed)) return '月份格式必须是 YYYY-MM'
+  const [year = 0, month = 0] = trimmed.split('-').map(Number)
+  const currentYear = now.getUTCFullYear()
+  const currentMonth = now.getUTCMonth() + 1
+  if (year > currentYear || (year === currentYear && month >= currentMonth)) {
+    return '月份必须是已结束的完整自然月（UTC）'
+  }
+  return null
+}
 
 const JOB_STATUS_DISPLAY: Record<string, { label: string; bgClass: string; textClass: string }> = {
   QUEUED: { label: '排队中', bgClass: 'bg-gray-700', textClass: 'text-gray-300' },
@@ -51,6 +66,16 @@ function coverageLabel(dataset: HistoryDataset) {
   return `${start} → ${end}`
 }
 
+const DATASET_STATUS_LABELS: Record<string, string> = {
+  PENDING: '待发布',
+  PUBLISHED: '已发布',
+  FAILED: '发布失败',
+}
+
+function datasetStatusLabel(status: string): string {
+  return DATASET_STATUS_LABELS[status] ?? status
+}
+
 interface HistoryDataPanelProps {
   onUseForBacktest?: (datasetId: string) => void
 }
@@ -59,9 +84,12 @@ export function HistoryDataPanel({ onUseForBacktest }: HistoryDataPanelProps) {
   const [symbols, setSymbols] = useState<string[]>(SUPPORTED_SYMBOLS)
   const [month, setMonth] = useState(DEFAULT_MONTH)
   const [formError, setFormError] = useState<string | null>(null)
+  const [submittingSymbols, setSubmittingSymbols] = useState<string[]>([])
+  const submissionLockRef = useRef(false)
+  const lastSubmissionRef = useRef<{ key: string; atMs: number } | null>(null)
 
-  const jobsQuery = useHistoryJobs()
-  const datasetsQuery = useHistoryDatasets()
+  const jobsQuery = useHistoryJobs({ limit: HISTORY_JOB_LIMIT })
+  const datasetsQuery = useHistoryDatasets({ limit: HISTORY_DATASET_LIMIT })
   const createJob = useCreateHistoryJob()
   const retryJob = useRetryHistoryJob()
 
@@ -76,35 +104,86 @@ export function HistoryDataPanel({ onUseForBacktest }: HistoryDataPanelProps) {
     )
   }
 
-  const handleDownload = async () => {
+  const submitArchiveJobs = useCallback(
+    async (intendedSymbols: string[], intendedMonth: string) => {
+      try {
+        const confirmed: string[] = []
+        const unknown: string[] = []
+        const failed: string[] = []
+        for (const symbol of intendedSymbols) {
+          const outcome = await createJob.create({
+            symbol,
+            month: intendedMonth,
+            source: 'binance_vision',
+            market: 'spot',
+            interval: '1m',
+          })
+          if (outcome.kind === 'confirmed') {
+            confirmed.push(symbol)
+          } else if (outcome.kind === 'unknown') {
+            unknown.push(symbol)
+          } else {
+            failed.push(symbol)
+          }
+        }
+        const summaries = [
+          confirmed.length > 0 ? `${confirmed.join('、')} 已确认` : '',
+          unknown.length > 0
+            ? `${unknown.join('、')} 写入结果未知（未确认受理），请先查询任务列表确认`
+            : '',
+          failed.length > 0 ? `${failed.join('、')} 已明确拒绝：${failed.map(() => '请求失败').join('、')}` : '',
+        ].filter(Boolean)
+        if (summaries.length > 0) {
+          setFormError(`${summaries.join('；')}。不要重复提交未确认部分。`)
+        }
+        void jobsQuery.refetch()
+      } finally {
+        submissionLockRef.current = false
+        setSubmittingSymbols([])
+      }
+    },
+    [createJob, jobsQuery],
+  )
+
+  const handleDownload = () => {
+    if (submissionLockRef.current || submittingSymbols.length > 0) return
     setFormError(null)
     if (symbols.length === 0) {
       setFormError('请至少选择一个币对')
       return
     }
-    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month.trim())) {
-      setFormError('月份格式必须是 YYYY-MM')
+    const monthError = validateArchiveMonth(month)
+    if (monthError) {
+      setFormError(monthError)
       return
     }
-    for (const symbol of symbols) {
-      const created = await createJob.create({
-        symbol,
-        month: month.trim(),
-        requested_by: 'console_user',
-      })
-      if (!created) {
-        setFormError(createJob.error ?? '创建任务失败')
-        return
-      }
-    }
+    const intendedSymbols = [...symbols]
+    const intendedMonth = month.trim()
+    const intentKey = `${intendedMonth}:${intendedSymbols.join(',')}`
+    const now = Date.now()
+    const previous = lastSubmissionRef.current
+    if (previous?.key === intentKey && now - previous.atMs < 1000) return
+    lastSubmissionRef.current = { key: intentKey, atMs: now }
+    submissionLockRef.current = true
+    setSubmittingSymbols(intendedSymbols)
+    void submitArchiveJobs(intendedSymbols, intendedMonth)
   }
 
   const handleRetry = async (job: HistoryJob) => {
     setFormError(null)
-    const retried = await retryJob.retry(job.job_id)
-    if (!retried) {
-      setFormError(retryJob.error ?? '重试失败')
+    const outcome = await retryJob.retry(job.job_id)
+    if (outcome.kind === 'confirmed') {
+      void jobsQuery.refetch()
+      return
     }
+    if (outcome.kind === 'unknown') {
+      setFormError(
+        `任务 ${job.job_id} 重试结果未知（未确认受理）；请先查询任务列表确认，不要重复重试。`,
+      )
+      void jobsQuery.refetch()
+      return
+    }
+    setFormError(outcome.error)
   }
 
   return (
@@ -145,10 +224,10 @@ export function HistoryDataPanel({ onUseForBacktest }: HistoryDataPanelProps) {
           </div>
           <button
             onClick={handleDownload}
-            disabled={createJob.isPending}
+            disabled={createJob.isPending || submittingSymbols.length > 0}
             className="rounded bg-blue-900/40 px-3 py-1.5 text-xs text-blue-200 hover:bg-blue-900/60 disabled:opacity-60"
           >
-            {createJob.isPending ? '提交中...' : '下载'}
+            {createJob.isPending || submittingSymbols.length > 0 ? '提交中...' : '下载'}
           </button>
         </div>
 
@@ -241,6 +320,11 @@ export function HistoryDataPanel({ onUseForBacktest }: HistoryDataPanelProps) {
             </table>
           </div>
         )}
+        {jobs.length === HISTORY_JOB_LIMIT && (
+          <p className="border-t border-gray-700 px-4 py-2 text-xs text-amber-300">
+            当前仅展示最近 {HISTORY_JOB_LIMIT} 条历史任务；更早记录请使用查询过滤条件。
+          </p>
+        )}
       </div>
 
       <div className="rounded-lg border border-gray-700 bg-gray-800/50 overflow-hidden">
@@ -266,6 +350,7 @@ export function HistoryDataPanel({ onUseForBacktest }: HistoryDataPanelProps) {
             <table className="min-w-full divide-y divide-gray-700">
               <thead className="bg-gray-800">
                 <tr>
+                  <th className="px-4 py-3 text-left text-xs font-medium uppercase text-gray-400">发布状态</th>
                   <th className="px-4 py-3 text-left text-xs font-medium uppercase text-gray-400">市场</th>
                   <th className="px-4 py-3 text-left text-xs font-medium uppercase text-gray-400">币对</th>
                   <th className="px-4 py-3 text-left text-xs font-medium uppercase text-gray-400">周期</th>
@@ -280,6 +365,20 @@ export function HistoryDataPanel({ onUseForBacktest }: HistoryDataPanelProps) {
               <tbody className="divide-y divide-gray-700">
                 {datasets.map(dataset => (
                   <tr key={dataset.dataset_id} className="table-row-hover">
+                    <td className="px-4 py-3 text-xs">
+                      <span
+                        className={clsx(
+                          'rounded px-2 py-1',
+                          dataset.status === 'PUBLISHED'
+                            ? 'bg-emerald-950/40 text-emerald-300'
+                            : dataset.status === 'FAILED'
+                              ? 'bg-red-950/40 text-red-300'
+                              : 'bg-gray-700 text-gray-300',
+                        )}
+                      >
+                        {datasetStatusLabel(dataset.status)}
+                      </span>
+                    </td>
                     <td className="px-4 py-3 text-sm text-gray-300">{dataset.market}</td>
                     <td className="px-4 py-3 text-sm text-gray-300">
                       {dataset.symbol}
@@ -320,6 +419,11 @@ export function HistoryDataPanel({ onUseForBacktest }: HistoryDataPanelProps) {
               </tbody>
             </table>
           </div>
+        )}
+        {datasets.length === HISTORY_DATASET_LIMIT && (
+          <p className="border-t border-gray-700 px-4 py-2 text-xs text-amber-300">
+            当前仅展示最近 {HISTORY_DATASET_LIMIT} 个数据集；更早记录请使用查询过滤条件。
+          </p>
         )}
         {datasets.length > 0 && (
           <details className="border-t border-gray-700 px-4 py-3 text-xs text-accent-3">

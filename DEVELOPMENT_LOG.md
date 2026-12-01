@@ -1649,3 +1649,93 @@
 - 按现有 lockfile 恢复已声明的 `@vitest/coverage-v8`，未改 package/lockfile/门槛；最终
   typecheck、lint、coverage 与 build 证据写入阶段 artifacts。
 - 根开发日志继续作为唯一历史文件；先前误建的 `docs/DEVELOPMENT_LOG.md` 已并入此处并删除。
+
+
+## 2026-11-29 数据—研究闭环：身份与采集边界起步
+
+- 历史导入 `POST /v1/data/history/jobs` 不再信任 payload 的 `requested_by`；审计身份统一取
+  `SessionMiddleware` 写入的 `request.state.actor`，旧字段仅为兼容并忽略。未认证 401、
+  CSRF 失败 403 在 route 之前短路，不调用提交服务，因此没有任务/数据集副作用。
+- 采集表单明确只提交 Binance Vision / Spot / 1m，并在本地按 UTC 拒绝当前月和未来月；
+  不开放后端不支持的市场、周期或币对。前端不再发送伪造身份字段。
+- 契约文档同步说明 actor 来源、401/403 无副作用与旧字段兼容语义；测试清单未新增文件，
+  `verify_test_manifest` 通过。
+- Research Data 页面支持 `dataset_id` / `run_id` 深链接恢复、目录选择、任务到研究版本的
+  真实 ID 跳转；Research Backtests 页面从 `dataset_id` 恢复选择，报告增加冻结输入区块。
+  一级 `数据管理` / `研究与回测` 入口接入同一目录、选择与深链接状态；运行详情 404/网络错误
+  显示为错误态而非“未选择”，运行失败可显式重试且冻结输入不变。
+- 当前仅完成第一批 TDD 红绿；完整数据—研究旅程、独立测试与 fresh reviewer 尚未开始。
+- 当前验证：Ruff check/format 3 个受影响 Python 文件通过；前端 typecheck 与 lint（0 errors /
+  7 既有 warnings）通过；58 个定向前端测试、18 个历史 API 测试通过。
+
+
+## 2026-11-29 数据—研究闭环：独立测试 F1/F2 修复
+
+- 测试员先冻结 DATA-01..DATA-10 反例，再独立复算候选 19 文件 digest；首轮结论 FAIL：
+  DATA-RESEARCH-F1（`/research` 运行详情错误被显示为“未选择”）与 DATA-RESEARCH-F2
+  （双击“下载”产生重复写意图）。其他要求通过；隔离 PG 因无新持久化行为标注为不适用。
+- F1 修复：`ConsoleResearch` 与 `/research/backtests` 一样区分未选择/加载中/详情失败/缓存过期；
+  404、网络与契约错误不再回落成空选择。
+- F2 修复：`HistoryDataPanel` 以稳定意图键（月份+币对集合）+短时间窗口和显式提交锁阻止
+  快速重复点击，在 mutation 状态渲染前也只产生一组写意图。
+- 修复后候选清单 `candidate-manifest-round2.json`，最终 digest 以最终冻结清单为准（artifacts/quant-console/20261128/phase-data-research/candidate-manifest-*.json）；已交同一测试员
+  做限定复验，保留原 finding_id 和 attempt 历史。
+
+
+
+## 2026-11-29 数据—研究闭环：fresh reviewer 首轮修复
+
+- fresh reviewer 首轮 NOT PASS：R-01 历史数据集发布状态未独立展示；R-02 列表截断未标注；
+  R-03 ConsoleResearch 运行错误分型缺永久回归测试；R-04 证据叙述与最终字节不一致；
+  R-05 round2 报告缺作者/执行者/分析者；R-06 接口契约表漏 research_dataset_id。
+- 已补任务/数据集列表上限标注、数据集 status 列、ConsoleResearch 404/网络/无选择永久测试；
+  契约表补齐 `research_dataset_id`；round2 报告修正文件变化数并补归因；开发日志不再写会
+  自指失效的具体 digest，改为指向最终冻结清单。所有 finding 保留 attempt 1 待复验。
+
+
+## 2026-11-29 父级最终复核 round1 退回
+
+- 父级 NOT_ACCEPTED，稳定 finding DATA-PARENT-01..04：最终源清单漏掉 useHistoryData.ts 且混入
+  artifacts 证据；数据版本双状态可能提交错误版本；未知写结果被误报失败并可解锁重复写；最终
+  全量 coverage/build、ledger 终态与 reviewer 报告落盘未闭合。
+- 父级发现不计作一次独立修复复验；保留既有 finding 与 attempt。新父项从 attempt 1 开始。
+- 已生成父轮基线完整源清单 parent-round1-baseline-source-manifest.json（20 文件），并创建
+  独立测试员先复现 P2/P3 与证据缺口，工程师随后按 v3 单写者限定修复。
+
+
+## 2026-11-29 父级 round1 退回后的限定修复
+
+- 完成 DATA-PARENT-02：目录选择、表单下拉与 URL query 统一为单一选择来源；下拉选择立即回写
+  Router，刷新恢复一致，提交请求 dataset_ids 与用户选择一致。
+- 完成 DATA-PARENT-03：写操作 hook 返回 confirmed/failed/unknown 三类结果；网络响应丢失显示
+  “结果未知（未确认）”与查询恢复入口，不自动重复写；覆盖 history create/retry 和 research
+  submit/retry，双币对部分成功分别展示已确认/未知。
+- 独立测试员父轮反例 7/7 已转正；最终全量 coverage 31 文件/229 测试通过，build 通过。
+- 源清单与证据清单分离：final-source-manifest.json 仅含 22 个真实源/文档差异，
+  final-evidence-manifest.json 单列 20 份证据（handoff 为避免自指不纳入 evidence digest）；排除 tsbuildinfo、父状态与 artifacts 源码混入。
+- reviewer 二轮完整报告与短复验已落盘；ledger 保留所有 attempt 并更新 R-01..R-06 真实终态。
+
+## 2026-11-29 父级 round1 测试员复验后再修
+
+- 测试员限定复验确认 P2/P3 与 coverage/build 通过，但发现 P1/P4 证据未闭合，以及 history retry
+  的 WriteOutcome 未被消费。已修 handleRetry，unknown 时显示查询恢复并 refetch；临时反例转为
+  `parentRound1HistoryRetry.independent.test.tsx` 永久回归。
+- 最终源清单纳入 3 个 parentRound1 永久反例，证据清单单列复验报告与最终 coverage/build 日志；
+  phase-final-handoff 与 ledger 已按最终字节重做并收口。
+
+## 2026-11-30 父级 round2 限定修复
+
+- DATA-PARENT-03 attempt 2：HTTP_504 明确归为结果未知，不因 HTTP 前缀误判为确定失败；
+  四个写入口（history create/retry、research create/retry）一致处理。
+- 双币对批次保留每项 confirmed/unknown/failed 事实：后续 ETH 明确拒绝不再清空 BTC 的已确认或
+  未知提示，且不引导整批重复提交。父级 6 个反例已转为永久测试。
+- DATA-PARENT-04 attempt 2：不再在审核后追加受审源段落；本轮先完成所有源码/开发日志，再冻结
+  源清单，测试与 fresh reviewer 绑定同一源摘要；证据增量另列，不改写旧报告摘要。
+
+## 2026-11-30 父级 round3 根因修复
+
+- DATA-PARENT-03 attempt 3：写入错误分类改为默认 unknown 的共用纯分类器；只有契约已核验且
+  在写副作用前返回的 HTTP_400/401/403/404/409/422 判 failed。HTTP_500/502/503/504、429、
+  网络错误、非 APIError、格式异常和未知码均保留 unknown。
+- history/research 四个写入 hook 共用同一分类器；父级 16 例与白名单/未知码契约矩阵已转永久测试。
+- 本轮先定稿源码与开发日志，再冻结源清单；测试员与 fresh reviewer 均绑定同一源摘要。

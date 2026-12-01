@@ -170,11 +170,12 @@ interface HistoryJobCreateRequest {
   source?: 'binance_vision' // 固定值，省略即默认；提交其它值 → 422
   market?: 'spot'          // 固定值，省略即默认；提交其它值 → 422
   interval?: '1m'          // 固定值，省略即默认；提交其它值 → 422
-  requested_by?: string
+  requested_by?: string       // 旧字段兼容；服务端忽略，身份取认证会话
 }
 ```
 
-错误语义：400 请求非法（不支持的 symbol / 非法月份 / 月份未结束）· 409 状态冲突（重试非 FAILED 任务）·
+错误语义：400 请求非法（不支持的 symbol / 非法月份 / 月份未结束）· 401 未认证 ·
+403 CSRF 失败（均无采集副作用）· 409 状态冲突（重试非 FAILED 任务）·
 503 PostgreSQL 不可用（不创建假任务）。
 
 归档是否存在**不在提交阶段判定**（提交路径不做任何远程 HTTP）：提交正常返回 202，

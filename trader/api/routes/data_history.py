@@ -175,11 +175,16 @@ def _iso(value: Any) -> Optional[str]:
 async def create_history_job(payload: HistoryJobCreateRequest, request: Request):
     """创建历史归档导入任务。"""
     service = history_service(request)
+    actor = getattr(request.state, "actor", None)
+    if not isinstance(actor, str) or not actor.strip():
+        raise HTTPException(status_code=401, detail="Authentication required")
     try:
         job = await service.submit_job(
             symbol=payload.symbol,
             month=payload.month,
-            requested_by=payload.requested_by,
+            # Legacy clients may still send `requested_by`; identity always comes
+            # from the authenticated session installed by SessionMiddleware.
+            requested_by=actor,
         )
     except OhlcvRequestError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

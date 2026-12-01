@@ -8,12 +8,15 @@ History Data API Tests
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from decimal import Decimal
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from trader.adapters.market_data.binance_vision import ArchiveNotFoundError
+from trader.api.auth import AuthSettings, MemorySessionStore, hash_password
 from trader.api.trading_app import create_trading_app
 
 app = create_trading_app()
@@ -33,6 +36,37 @@ from trader.tests.fakes.fake_history_store import (
 YEAR = 2026
 MONTH = 9
 MONTH_STR = "2026-09"
+PASSWORD = "correct horse battery staple"
+
+
+async def _auth_client(store):
+    """真实 SessionMiddleware + 真实登录路由，不绕过认证或 CSRF。"""
+
+    async def _fake_store():
+        return store
+
+    original_get_store = ingestion_module.get_history_dataset_store
+    ingestion_module.get_history_dataset_store = _fake_store
+    sessions = MemorySessionStore()
+    settings = AuthSettings(
+        username="owner",
+        password_hash=hash_password(PASSWORD),
+        secure_cookie=False,
+        origin="http://testserver",
+        require_auth=True,
+    )
+    application = create_trading_app(
+        sessions=sessions,
+        auth_settings=settings,
+        history_service=HistoryIngestionService(),
+    )
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=application), base_url="http://testserver"
+    )
+    login = await client.post("/v1/auth/login", json={"username": "owner", "password": PASSWORD})
+    assert login.status_code == 200
+    client.auth_harness_restore_store = original_get_store
+    return client, login.json()["csrf_token"]
 
 
 def _full_month_bars() -> list[KlineBar]:
@@ -73,6 +107,75 @@ def history_backend(monkeypatch):
 
     monkeypatch.setattr(HistoryJobWorker, "start", _noop_start)
     return store
+
+
+def test_create_history_job_rejects_future_month(history_backend):
+    future = datetime.now(timezone.utc).month + 1
+    year = datetime.now(timezone.utc).year + (1 if future == 13 else 0)
+    future_month = f"{year:04d}-{(1 if future == 13 else future):02d}"
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/data/history/jobs",
+            json={"symbol": "BTCUSDT", "month": future_month},
+        )
+    assert response.status_code == 400
+    assert response.json()["detail"].endswith("only completed months are available")
+
+
+@pytest.mark.asyncio
+async def test_create_history_job_ignores_payload_requested_by(history_backend):
+    client, csrf = await _auth_client(history_backend)
+    try:
+        response = await client.post(
+            "/v1/data/history/jobs",
+            json={
+                "symbol": "BTCUSDT",
+                "month": MONTH_STR,
+                "requested_by": "forged-actor",
+            },
+            headers={"x-csrf-token": csrf},
+        )
+        assert response.status_code == 202, response.text
+        assert response.json()["requested_by"] == "owner"
+        jobs = await history_backend.list_jobs()
+        assert len(jobs) == 1
+        assert jobs[0]["requested_by"] == "owner"
+    finally:
+        ingestion_module.get_history_dataset_store = client.auth_harness_restore_store
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_create_history_job_without_session_has_no_side_effect(history_backend):
+    client, _ = await _auth_client(history_backend)
+    client.cookies.clear()
+    try:
+        response = await client.post(
+            "/v1/data/history/jobs",
+            json={"symbol": "BTCUSDT", "month": MONTH_STR},
+        )
+        assert response.status_code == 401
+        assert response.json()["detail"] == "Authentication required"
+        assert await history_backend.list_jobs() == []
+    finally:
+        ingestion_module.get_history_dataset_store = client.auth_harness_restore_store
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_create_history_job_without_csrf_has_no_side_effect(history_backend):
+    client, _ = await _auth_client(history_backend)
+    try:
+        response = await client.post(
+            "/v1/data/history/jobs",
+            json={"symbol": "BTCUSDT", "month": MONTH_STR},
+        )
+        assert response.status_code == 403
+        assert response.json()["detail"] == "CSRF validation failed"
+        assert await history_backend.list_jobs() == []
+    finally:
+        ingestion_module.get_history_dataset_store = client.auth_harness_restore_store
+        await client.aclose()
 
 
 def test_create_history_job_returns_202_with_queued_job(history_backend):

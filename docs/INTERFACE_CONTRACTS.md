@@ -2514,7 +2514,10 @@ class ExecutionRepository:
 - `source`（默认 `binance_vision`）
 - `market`（默认 `spot`）
 - `interval`（默认 `1m`）
-- `requested_by`（默认 `console_user`）
+- `requested_by`（旧客户端兼容字段，默认 `console_user`；**服务端忽略其身份值**）
+- `POST /v1/data/history/jobs` 的审计身份始终取认证会话 `request.state.actor`，由
+  `SessionMiddleware` 写入；未认证 401、CSRF 失败 403 时都不调用提交服务，不产生任务。
+  `retry` 保持既有语义：复用原任务的 `requested_by`，不虚构未经持久化的重试审计。
 
 `HistoryJobResponse` 字段：
 
@@ -2531,6 +2534,7 @@ class ExecutionRepository:
 | `error_code` | str \| null | 见下表 |
 | `error_reason` | str \| null | 可读原因 |
 | `attempt` | int | 重试次数 |
+| `research_dataset_id` | str \| null | 发布成功后对应的 Research 数据集 ID（`ds_*`） |
 | `created_at` / `started_at` / `finished_at` / `updated_at` | str \| null | 时间戳 |
 
 错误码（`error_code`）：
