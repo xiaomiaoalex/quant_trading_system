@@ -33,7 +33,9 @@ def repo_root(root: str | None = None) -> Path:
     return Path(result.stdout.strip())
 
 
-def emit(node: str, status: str, phase: int, duration_ms: int, reason: str = "", root: str | None = None) -> None:
+def emit(
+    node: str, status: str, phase: int, duration_ms: int, reason: str = "", root: str | None = None
+) -> None:
     root = root or _ROOT_ARG
     script = repo_root(root) / "scripts" / "workflow_metrics.py"
     cmd = [
@@ -167,7 +169,10 @@ def main() -> None:
         findings = data if isinstance(data, list) else data.get("findings", [])
         for finding in findings:
             status = str(finding.get("status", "")).lower()
-            if status not in {"resolved", "closed", "fixed"} and int(finding.get("attempt", 0)) >= 3:
+            if (
+                status not in {"resolved", "closed", "fixed"}
+                and int(finding.get("attempt", 0)) >= 3
+            ):
                 fail(
                     args.phase,
                     started,
@@ -175,7 +180,10 @@ def main() -> None:
                     f"finding {finding.get('finding_id')} reached 3 unresolved attempts",
                 )
 
-    staged = run(["git", "add", "-A", "--", ".", ":(exclude)artifacts/**", ":(exclude).workbuddy/**"], check=False)
+    staged = run(
+        ["git", "add", "-A", "--", ".", ":(exclude)artifacts/**", ":(exclude).workbuddy/**"],
+        check=False,
+    )
     if staged.returncode != 0:
         fail(args.phase, started, node, staged.stderr.strip() or "git add failed")
 

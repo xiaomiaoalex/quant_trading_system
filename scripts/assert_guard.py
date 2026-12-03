@@ -45,7 +45,9 @@ SKIP_MARKERS = (
 REASON_MARKERS = ("reason=", "reason =", "#", "issue", "GH-", "TODO")
 
 
-def run(args: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+def run(
+    args: list[str], cwd: Path | None = None, check: bool = True
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         args, capture_output=True, text=True, check=check, cwd=str(cwd) if cwd else None
     )
@@ -178,8 +180,12 @@ def scan(
                 line += 1
 
     # Collect all added assertions first: unified diff lists deletions before additions.
-    added_texts = [r["text"] for r in rows if r["sign"] == "+" and r["text"].startswith(ASSERT_STARTS)]
-    deleted_texts = [r["text"] for r in rows if r["sign"] == "-" and r["text"].startswith(ASSERT_STARTS)]
+    added_texts = [
+        r["text"] for r in rows if r["sign"] == "+" and r["text"].startswith(ASSERT_STARTS)
+    ]
+    deleted_texts = [
+        r["text"] for r in rows if r["sign"] == "-" and r["text"].startswith(ASSERT_STARTS)
+    ]
 
     findings: list[dict[str, Any]] = []
     for row in rows:
@@ -190,18 +196,36 @@ def scan(
                 disposition = "auto" if found else "review"
                 rule = "normalized_equal" if found else "expression_changed"
                 findings.append(
-                    finding("assertion_deleted", row["file"], row["line"], text, disposition, rule, row["hunk"])
+                    finding(
+                        "assertion_deleted",
+                        row["file"],
+                        row["line"],
+                        text,
+                        disposition,
+                        rule,
+                        row["hunk"],
+                    )
                 )
             elif text.startswith("def test_"):
                 findings.append(
-                    finding("test_removed", row["file"], row["line"], text, "block", "test_removed", row["hunk"])
+                    finding(
+                        "test_removed",
+                        row["file"],
+                        row["line"],
+                        text,
+                        "block",
+                        "test_removed",
+                        row["hunk"],
+                    )
                 )
         elif any(marker in text for marker in SKIP_MARKERS):
             documented = any(marker in text for marker in REASON_MARKERS)
             disposition = "review" if documented else "block"
             rule = "documented_skip" if documented else "undocumented_skip"
             findings.append(
-                finding("skip_added", row["file"], row["line"], text, disposition, rule, row["hunk"])
+                finding(
+                    "skip_added", row["file"], row["line"], text, disposition, rule, row["hunk"]
+                )
             )
 
     if len(added_texts) < len(deleted_texts):
@@ -285,10 +309,21 @@ def emit(root: Path, status: str, phase: int, duration_ms: int, reason: str) -> 
     if not script.exists():
         return
     cmd = [
-        sys.executable, str(script), "event",
-        "--node", "assert_guard", "--status", status,
-        "--phase", str(phase), "--duration-ms", str(duration_ms),
-        "--role", "gate", "--note", "assertion integrity",
+        sys.executable,
+        str(script),
+        "event",
+        "--node",
+        "assert_guard",
+        "--status",
+        status,
+        "--phase",
+        str(phase),
+        "--duration-ms",
+        str(duration_ms),
+        "--role",
+        "gate",
+        "--note",
+        "assertion integrity",
     ]
     if reason:
         cmd += ["--failure-reason", reason]
@@ -333,10 +368,16 @@ def main() -> None:
 
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        args.out.write_text(
+            json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
 
     if args.phase:
-        reason = "" if report["ok"] else f"auto={report['counts']['auto']} review={report['counts']['review']} block={report['counts']['block']}"
+        reason = (
+            ""
+            if report["ok"]
+            else f"auto={report['counts']['auto']} review={report['counts']['review']} block={report['counts']['block']}"
+        )
         emit(root, "pass" if report["ok"] else "fail", args.phase, duration, reason)
 
     print(json.dumps(report, ensure_ascii=False))

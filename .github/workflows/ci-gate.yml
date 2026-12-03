@@ -97,7 +97,8 @@ jobs:
       # line-length setting from pyproject.toml ([tool.ruff]).
       - name: Run Python formatting checks
         run: |
-          FILES="scripts/verify_test_manifest.py scripts/check_junit.py \
+          FILES="scripts/assert_guard.py scripts/auto_gate_commit.py scripts/workflow_metrics.py \
+          scripts/verify_test_manifest.py scripts/check_junit.py \
           scripts/check_coverage.py scripts/compose_smoke.py \
           scripts/deploy_preflight.py scripts/release_manifest.py \
           scripts/summarize_observation.py scripts/release_binding.py \

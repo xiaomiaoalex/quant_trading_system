@@ -150,7 +150,9 @@ def build_summary(args: argparse.Namespace) -> None:
     out = summary_path(args.root)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"ok": True, "summary_path": str(out), "summary": summary}, ensure_ascii=False))
+    print(
+        json.dumps({"ok": True, "summary_path": str(out), "summary": summary}, ensure_ascii=False)
+    )
 
 
 def main() -> None:
@@ -160,7 +162,11 @@ def main() -> None:
     event = sub.add_parser("event", help="append one workflow event")
     event.add_argument("--root", help="repository root; defaults to git root of cwd")
     event.add_argument("--node", required=True)
-    event.add_argument("--status", required=True, choices=["start", "pass", "fail", "blocked", "human_intervention"])
+    event.add_argument(
+        "--status",
+        required=True,
+        choices=["start", "pass", "fail", "blocked", "human_intervention"],
+    )
     event.add_argument("--phase", type=int, default=0)
     event.add_argument("--role", default="")
     event.add_argument("--agent-id", default="")
