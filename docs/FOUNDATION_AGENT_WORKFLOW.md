@@ -1,7 +1,8 @@
 # 基础重构：工程师、独立测试员与只读审核员工作流
 
-版本：3；生效日期：2026-11-02。用户已授权增加独立测试员、继续阶段式开发，
-并要求减少高成本父 Agent 的日常调用。版本 2 的历史报告与计数原样保留，不伪称当时已采用版本 3。
+版本：4；生效日期：2026-12-02。用户已授权减少人工审核与人工介入，让关键步骤自动衔接。
+版本 3 的历史报告与计数原样保留，不伪称当时已采用版本 4。版本 4 只改变自动衔接、证据包复用与指标采集，
+不改变 G1–G6、T1–T8、三轮升级门禁、写入权边界和证据指纹规则。
 业务范围和阶段验收沿用 [阶段计划](FOUNDATION_REFACTOR_PHASE0.md)，不另立一套业务规格。
 父 Agent 维护 [状态文件](FOUNDATION_WORKFLOW_STATE.json) 的阶段边界、升级事件与最终交付；
 工程师在该阶段 artifacts 目录维护日常交接和同一问题处理次数，不逐次调用父 Agent 更新状态。
@@ -26,7 +27,9 @@
 工程师在同一 workspace 创建或唤醒阶段内测试员、每轮新审核员，使用 `notifyOnFinish=true`
 使通知返回工程师；显式报告也发给工程师。不得让日常完成通知落到父 Agent。
 父 Agent 名下遗留的测试员/审核员不用于新日常闭环；需要继续独立验证时，由工程师创建新会话。
-不增加 cron/heartbeat、后台调度器或插件，不轮询、不 detach。工程师负责实际调用下一步工具；
+不增加 cron/heartbeat、后台轮询调度器或 detach。关键步骤由当前 Agent 在收到结构化报告后直接调用下一工具的显式链自动衔接。
+Smart Session 只监控会话状态、上下文用量与压缩；节点状态、成功率、失败原因、执行耗时和人工介入次数由
+`scripts/workflow_metrics.py` 写入 `artifacts/workflow-metrics/events.jsonl`，汇总结果在同目录 `summary.json`。
 本文和 JSON 本身不是后台执行服务。工程师停止、通知缺失或权限阻塞时不能假定任务仍在推进。
 
 本主机已保存“架构师”“工程师”“审核员（DeepSeek）”和“测试员”四个 profiles。
@@ -94,20 +97,21 @@
 | 发起节点 | 日常接收节点 | 触发条件 | 父 Agent 是否参与 |
 |---|---|---|---|
 | 父 Agent | 工程师 | 阶段开始；给出验收、范围、写入权与返回地址 | 一次 |
-| 工程师 | 测试员 | 实现/限定修复冻结；需首次独立测试或修复后复验 | 否 |
+| 工程师 | 测试员 | 实现/限定修复冻结；首次测试用新会话，修复后复验复用同一 Agent ID + 增量证据包 | 否 |
 | 测试员 | 工程师 | 测试通过、发现可复现缺陷、fixture 修正或执行证据判读完成 | 否 |
-| 工程师 | 新一轮审核员 | 必需独立测试全通过、指纹冻结；每轮审核使用新会话 | 否 |
+| 工程师 | 审核员 | 必需独立测试全通过、指纹冻结；阶段门禁用新会话，修复后复审复用同一 Agent ID | 否 |
 | 审核员 | 工程师 | 审核 pass/fail/blocked 及逐项证据完成 | 否 |
-| 工程师 | 测试员 | 审核 fail 后的限定修复冻结，先复验再派新审核员 | 否 |
+| 工程师 | 测试员 | 审核 fail 后的限定修复冻结，先复验再交同一审核员复审 | 否 |
 | 工程师 | 父 Agent | 同一 finding 三次修复—独立复验仍未解；或最终审核通过且阶段完整交付 | 仅这两种情况 |
 
 路由示例：
 
 ```text
 阶段开始：父 Agent -> 工程师
-日常循环：工程师 -> 测试员 -> 工程师
-                 -> 新审核员 -> 工程师
-                      | fail -> 工程师修复 -> 测试员复验 -> 新审核员
+日常循环：工程师 -> 测试员（首次新会话）-> 工程师
+                 -> 审核员（阶段门禁新会话）-> 工程师
+                      | fail -> 工程师修复 -> 测试员复验（同 Agent ID）
+                             -> 审核员复审（同 Agent ID，高风险或两轮失败后强制新会话）
 同一问题第 3 次修复复验仍失败：工程师 -> 父 Agent
 最终测试与审核均通过且交付完整：工程师 -> 父 Agent（仅一次）
 ```
@@ -138,8 +142,8 @@ review round 也不清零。新根因可以另建 finding，但不得把旧根�
 | `REVIEWING` | 任一验收或通用约束失败 | 记录 finding/attempt；直接回到 `FIXING`，不通知父 Agent |
 | `REVIEWING` | 同一 finding 三次修复复验后仍失败 | 冻结并一次性升级父 Agent；父给方案前不继续 |
 | `REVIEWING` | 最新审核 `overall=pass` 且最终交付条件齐全 | 工程师一次性 handoff 父 Agent，进入 `READY_TO_COMMIT` |
-| `READY_TO_COMMIT` | 父 Agent 核验差异、指纹和证据成立 | 父 Agent 创建已授权的本地提交；工程师不参与 |
-| `COMMITTING` | 本地提交成功且父 Agent 核验 | 父 Agent 记录 `PHASE_COMPLETE`，再开始下一阶段 |
+| `READY_TO_COMMIT` | 工程师一次性 handoff 且自动脚本门禁成立 | 父 Agent 只运行 `scripts/auto_gate_commit.py --phase <N>`；脚本核验报告、指纹、三轮计数和 git 状态后自动本地提交，失败则冻结 |
+| `COMMITTING` | 脚本返回 commit hash 且 `git show`/`git status` 核验通过 | 自动记录 `PHASE_COMPLETE` 和指标事件，再开始下一阶段；push/merge/deploy 仍需单独授权 |
 | 任意状态 | 未知文件变更、需求冲突、权限或证据无法对应 | 冻结；超出工程师授权才升级父 Agent，不伪造通过 |
 
 高影响阶段 2–6 均必须经过独立测试；阶段 0/1 已完成，不追溯重写通过记录。
@@ -170,6 +174,7 @@ review round 也不清零。新根因可以另建 finding，但不得把旧根�
 | G4 | 报告对应同一分支、base、完整修改/新增文件清单与文件内容指纹 |
 | G5 | 实现/测试/审核职责和写入权未越界；无未经授权的账户、部署、历史操作 |
 | G6 | 接口、架构、迁移说明及 CI 测试入口与实现一致 |
+| G7 | 测试断言未被删除、skip/xfail 标记或测试函数移除；`scripts/assert_guard.py` 对 base_commit 的 diff 无 high finding，豁免须逐条记入 waivers 文件 |
 
 测试员在看工程师的“通过结论”之前先根据契约写测试设计，再读代码定点验证。
 允许复用 fake clock/传输接口，但不复用被测计算作为断言的答案。
@@ -394,3 +399,112 @@ usage limit / action was not executed”；没有创建测试员，也没有执�
 这仅证明该执行通道可用并复验已有service套件，不代表独立测试或阶段2已通过。
 后续依第2.1节恢复测试员用例编写，由父 Agent 代跑核准命令、测试员分析原始证据；
 环境事件不增加测试失败计数或正式审核轮次。
+
+---
+
+## 8. 版本 4 自动衔接与监控契约
+
+### 8.1 证据包优先，聊天记录不作为交接物
+
+每个阶段维护两个文件，所有角色只读同一份版本化工件：
+
+- `docs/FOUNDATION_STAGE_CONTRACT.md`：本阶段验收编号、非目标、接口契约、风险等级、允许写入范围。
+- `artifacts/foundation/phase<N>/handoff.json`：base_commit、HEAD、`git diff --name-status`、`git ls-files --others --exclude-standard`、源文件 SHA-256 清单、总摘要、上轮 findings 状态、未运行项。
+
+派工提示词只给文件路径、commit 和本轮任务，禁止粘贴整段项目历史。复验使用增量证据包：
+`finding_id`、`attempt`、新 commit、与上轮摘要的差异、`checks` 原始输出路径。
+
+### 8.2 会话复用规则
+
+- 测试员：首次独立测试用新会话。修复后复验用 `send_agent_prompt` 发给同一 Agent ID，附增量证据包。
+- 审核员：阶段门禁用新会话，保持职责独立。修复后复审默认复用同一 Agent ID。
+- 强制新会话条件：改动触及业务契约、权限、真实账户或资金路径；同一 finding 已失败两轮；审核员上下文达到 Smart Session 的 compact 线；复用会话出现旧结论污染。
+- 复用不得绕过三轮升级门禁。`finding_id` 与 `attempt` 以 ledger 为准，换会话不清零。
+
+### 8.3 自动衔接链
+
+1. 工程师实现冻结后，直接调用测试员工具并写 `start` 事件，不等人工确认。
+2. 测试员报告回到工程师后，工程师按报告内容直接修复或创建审核员，不抄送父 Agent。
+3. 审核 fail 后自动进入限定修复，脚本门禁未通过前不得提交。
+4. 最终 handoff 到达父 Agent 后，父 Agent 不再逐项人工核验，只运行 `scripts/auto_gate_commit.py --phase <N>`。
+5. 脚本通过则本地提交并写 `pass` 事件；脚本失败则冻结、写 `fail` 或 `blocked` 事件，按失败原因回到工程师或升级父 Agent。
+6. push、merge、deploy、外发、改权限、操作真实账户仍需单独授权，脚本永不执行。
+
+### 8.4 指标事件
+
+所有节点在关键转换点调用 `scripts/workflow_metrics.py event`，字段至少包含：
+`node`、`status`（start/pass/fail/blocked/human_intervention）、`phase`、`role`、`agent_id`、
+`duration_ms`、`failure_reason`、`finding_id`、`attempt`、`commit`、`source_digest`。
+
+运行 `scripts/workflow_metrics.py summary` 重建 `artifacts/workflow-metrics/summary.json`，包含：
+各节点状态计数、成功率、平均与 p95 耗时、失败原因分布、人工介入次数。
+Smart Session 提供会话级上下文用量、压缩记录、计划额度和按模型/工作区/agent 类型的 token 分布；
+两者路径互补，不能用 Smart Session 的图表替代节点级指标。
+
+### 8.5 异常处理
+
+- 权限或会话错误记为 `BLOCKED`，保留原始错误，不换工具规避，不无限重试。
+- 同一 finding 三次修复复验仍未解，自动冻结并升级父 Agent，写 `human_intervention` 事件。
+- 报告缺字段、指纹不符、HEAD 变化、未跟踪文件未枚举，一律不提交。
+- 人工 gate 只在用户明确要求的节点保留；版本 4 默认仅保留 push/merge/deploy 授权门。
+
+### 8.6 断言完整性守卫（G7 的自动执行）
+
+`scripts/assert_guard.py` 在提交门禁中自动执行，检测相对 base_commit 的测试文件差异：
+删除的 `assert` 语句、新增的 `pytest.mark.skip`/`xfail`、移除的 `def test_`、断言净减少。
+这些正是"测试全绿但与旧系统行为不符"的最常见来源。
+
+- 默认测试路径 `trader/tests`；`--test-path` 可重复指定其他目录。
+- base 自动取运行时 HEAD，即待提交改动的前一轮边界，无需人工填写或更新 SHA。
+  每次提交只检查自身增量，连续提交逐段接力覆盖全程。`--base` 仅供一次性历史追溯，
+  不进入日常流程。阶段契约中的 `base_commit` 字段仅为人工阅读参考，脚本不读取。
+- 合法豁免写入 JSON：`{"waivers": ["path:line:assertion_deleted"]}`，用 `--waivers` 传入。
+  每条豁免必须在审核报告 `limitations` 中说明原因，否则审核员不得放行。
+- `--enforce` 使 high finding 返回退出码 2。`auto_gate_commit.py` 已内嵌该检查，
+  不通过即冻结、不提交，并写 `assert_guard` 指标事件。
+- 守卫只覆盖文本层面的断言削弱；语义等价改写与期望值是否来自契约仍需测试员按 G2/G3 判断。
+
+#### 三级分流与自动处理
+
+守卫对每条断言改动给出 `disposition`，不再用静态白名单一刀切：
+
+| 分流 | 判定规则 | 自动处理 |
+|---|---|---|
+| `auto` | 删除的断言与新增断言规范化后文本相同，仅空格/引号或位置变化；或审核已判 legitimate | 记录事件，放行 |
+| `review` | 断言表达式变化；skip/xfail 带理由；审核未裁决 | 生成最小审核包，交审核员判定 |
+| `block` | 无理由 skip/xfail；测试函数被删除；断言净减少 | 门禁直接拒绝，退回工程师 |
+
+自动闭环：
+
+1. `assert_guard.py` 运行时自动取 HEAD 为 base，逐条分类，写 `assert-guard-packet.md`。
+   审核包只含未决项和对应 diff hunk，不携带项目历史上下文。
+2. 工程师把审核包路径发送给审核员（阶段门禁新会话；修复复审可复用同一 Agent ID），
+   审核员逐项给出 `legitimate` 或 `weakened`，附证据。
+3. 结论写入 `artifacts/foundation/phase<N>/assert-guard-verdict.json`，键为 finding key：
+   `{"findings": {"<file>:<line>:<kind>": {"decision": "legitimate|weakened", "rationale": "...", "evidence": "..."}}}`。
+4. `auto_gate_commit.py` 自动读取该文件重跑守卫。`legitimate` 转 `auto` 放行，
+   `weakened` 转 `block` 拒绝；任何未裁决 `review` 或 `block` 都阻止提交并写失败事件。
+5. 审核结论只作用于当前这一次改动。下一提交 base 前移，旧结论自然失效，无长期白名单维护。
+
+自测覆盖：格式等价改写、表达式变化、带理由 skip、删除测试、断言净减少、审核结论回流。
+语义正确性（期望值是否来自契约）仍由 G2/G3 与审核员负责，脚本不替人做最终判断。
+
+### 8.7 行为差异指纹（重构阶段的对等验证）
+
+适用于以"行为不变"为目标的阶段。测试员在契约允许的 fixtures 上，对旧实现与新实现
+喂同一批输入，逐阶段比对输出结构，只记录差异特征，不记录业务明文：
+
+- 差异发生在哪个处理阶段、哪个字段/片段序号、第一个不同字节的偏移、两侧数据长度。
+- 这些字段组成 `finding_id` 的稳定指纹，重复出现的指纹归为同一 finding，不重复计数。
+- 与 `source_digest` 的区别：源指纹证明"代码没被偷偷改"，行为指纹证明"新代码行为一致"。
+- 行为指纹写入 `handoff.json` 的 `behavior_fingerprints` 字段；指纹不消失不得判阶段通过。
+- 若无旧实现可对照（全新功能），在契约中标注 `behavior_baseline: none`，此项不适用。
+
+### 8.8 记忆环：审核意见转规则
+
+审核员的 blocking findings 与父 Agent 的升级结论，按如下流程沉淀，避免同类问题跨阶段重犯：
+
+- 测试员或审核员每轮找出 3 条以上同类根因时，在报告 `rule_candidates` 列出候选规则。
+- 工程师汇总到 `docs/EXPERIENCE_SUMMARY.md`，父 Agent 每季度提炼进 `AGENTS.md` 或 `rules/`。
+- 规则落成静态检查的优先（lint、断言守卫、契约校验）；无法静态化的才写成文字规则。
+- 规则写入后，后续阶段的审核报告须逐条引用规则编号，确认未违反。

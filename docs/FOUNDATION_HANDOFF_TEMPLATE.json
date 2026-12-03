@@ -1,0 +1,49 @@
+{
+  "workflow_version": 4,
+  "phase": 0,
+  "handoff_id": "<unique>",
+  "from_agent_id": "<actual>",
+  "to_agent_id": "<actual>",
+  "handoff_kind": "phase_start | implement_freeze | execution_request | phase_final_handoff | three_attempt_escalation",
+  "finding_id": "",
+  "attempt": 0,
+  "branch": "<branch>",
+  "base_commit": "<full sha>",
+  "head_commit": "<full sha>",
+  "contract_path": "docs/FOUNDATION_STAGE_CONTRACT.md",
+  "changed_files": [],
+  "untracked_files": [],
+  "deleted_files": [],
+  "source_digest": "<sha256 of sorted source list>",
+  "source_files": [],
+  "delta": {
+    "since_commit": "<full sha>",
+    "new_commit": "<full sha>",
+    "finding_status_changes": [],
+    "new_checks": []
+  },
+  "checks": [],
+  "blocking_findings": [],
+  "limitations": [],
+  "unexecuted_checks": [],
+  "behavior_fingerprints": [
+    {
+      "fingerprint_id": "<stable-id>",
+      "stage": "<processing-stage>",
+      "fragment_index": 0,
+      "first_diff_byte": 0,
+      "old_length": 0,
+      "new_length": 0,
+      "baseline": "<old implementation ref or none>"
+    }
+  ],
+  "rule_candidates": [],
+  "workspace_frozen": true,
+  "evidence_paths": [],
+  "metrics": {
+    "node": "<node name>",
+    "status": "start | pass | fail | blocked | human_intervention",
+    "duration_ms": 0,
+    "failure_reason": ""
+  }
+}
