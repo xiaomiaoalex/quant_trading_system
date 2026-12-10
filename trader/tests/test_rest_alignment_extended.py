@@ -107,14 +107,21 @@ class TestRESTAlignmentExtended:
         assert coordinator._secret_key == "test_secret"
 
     @pytest.mark.asyncio
-    async def test_start(self):
-        """测试启动"""
+    async def test_start(self, monkeypatch):
+        """测试启动（不触碰真实网络）"""
+
+        async def _no_time_sync(self) -> None:
+            return None
+
+        monkeypatch.setattr(RESTAlignmentCoordinator, "_sync_server_time_offset", _no_time_sync)
         coordinator = RESTAlignmentCoordinator(api_key="test_key", secret_key="test_secret")
 
         await coordinator.start()
-
-        assert coordinator._running is True
-        assert coordinator._session is not None
+        try:
+            assert coordinator._running is True
+            assert coordinator._session is not None
+        finally:
+            await coordinator.stop()
 
     @pytest.mark.asyncio
     async def test_stop_not_running(self):

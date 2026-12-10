@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from scripts import deploy_gate  # noqa: E402
+from scripts import verify_deploy_gate_live as live_verifier  # noqa: E402
 from scripts.collect_runtime_release_binding import EXPECTED_SERVICES  # noqa: E402
 from trader.trading import migrations as migrations_module  # noqa: E402
 
@@ -149,6 +150,53 @@ class TestVerifyDeployGateLiveReport:
         assert set(report["pre_gate_errors"]) == EXPECTED_ERRORS
         assert sorted(report["expected_errors_present"]) == sorted(EXPECTED_ERRORS)
         assert report["unexpected_errors"] == []
+
+
+class TestReadinessProbe:
+    """The live script must wait for POSTGRES_DB, not just the server socket.
+
+    The official postgres entrypoint starts a temporary init server and only
+    then creates ``POSTGRES_DB``; ``pg_isready`` already returns 0 during that
+    window, so the previous probe let ``psql -d trading`` race the database
+    creation (observed on CI as ``FATAL: database "trading" does not exist``).
+    """
+
+    class _Result:
+        def __init__(self, returncode: int) -> None:
+            self.returncode = returncode
+            self.stderr = ""
+
+    def test_wait_for_database_retries_until_real_psql_succeeds(self, monkeypatch, tmp_path):
+        calls: list[tuple[str, ...]] = []
+
+        def fake_compose(compose_file, project, *args):
+            calls.append(args)
+            # First probe lands in the entrypoint init window (database not
+            # created yet); the second is the real ready state.
+            return self._Result(1 if len(calls) == 1 else 0)
+
+        monkeypatch.setattr(live_verifier, "_compose", fake_compose)
+        live_verifier._wait_for_database(tmp_path / "compose.yml", "proj", attempts=3, interval=0)
+
+        assert len(calls) == 2
+        for args in calls:
+            assert args[:4] == ("exec", "-T", "postgres", "psql")
+            assert "-d" in args and "trading" in args
+            assert "pg_isready" not in args
+
+    def test_wait_for_database_fails_closed_after_attempts(self, monkeypatch, tmp_path):
+        calls: list[tuple[str, ...]] = []
+
+        def fake_compose(compose_file, project, *args):
+            calls.append(args)
+            return self._Result(1)
+
+        monkeypatch.setattr(live_verifier, "_compose", fake_compose)
+        with pytest.raises(RuntimeError, match="POSTGRES_NOT_READY"):
+            live_verifier._wait_for_database(
+                tmp_path / "compose.yml", "proj", attempts=2, interval=0
+            )
+        assert len(calls) == 2
 
 
 # --------------------------------------------------------------------------

@@ -64,7 +64,10 @@ def _write_compose(path: Path, project: str, port: int) -> None:
                 "    ports:",
                 f'      - "127.0.0.1:{port}:5432"',
                 "    healthcheck:",
-                '      test: ["CMD-SHELL", "pg_isready -U trader -d trading"]',
+                # ``pg_isready`` reports "accepting connections" while the
+                # official entrypoint's temporary init server is still
+                # creating POSTGRES_DB.  Probe the target database for real.
+                '      test: ["CMD-SHELL", "psql -U trader -d trading -c \'SELECT 1\'"]',
                 "      interval: 2s",
                 "      timeout: 3s",
                 "      retries: 30",
@@ -114,6 +117,41 @@ def _psql_capture(compose_file: Path, project: str, sql: str) -> str:
     if result.returncode != 0:
         raise RuntimeError(f"PSQL_CAPTURE_FAILED:{result.stderr.strip()[:400]}")
     return result.stdout.strip()
+
+
+def _wait_for_database(
+    compose_file: Path,
+    project: str,
+    *,
+    attempts: int = 60,
+    interval: float = 1.0,
+) -> None:
+    """Wait until ``POSTGRES_DB`` accepts a real query.
+
+    ``pg_isready`` is not sufficient: the official postgres entrypoint starts
+    a temporary server while it creates the role/database, and ``pg_isready``
+    reports "accepting connections" even though ``-d trading`` does not exist
+    yet.  A real ``psql`` query is the only proof that the database is ready.
+    """
+    for _ in range(attempts):
+        probe = _compose(
+            compose_file,
+            project,
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "-U",
+            "trader",
+            "-d",
+            "trading",
+            "-c",
+            "SELECT 1",
+        )
+        if probe.returncode == 0:
+            return
+        time.sleep(interval)
+    raise RuntimeError("POSTGRES_NOT_READY")
 
 
 def _seed(compose_file: Path, project: str, *, blocked: bool) -> None:
@@ -170,24 +208,7 @@ def main() -> int:
         up = _compose(compose_file, args.project, "up", "-d", "postgres")
         if up.returncode != 0:
             raise RuntimeError(f"COMPOSE_UP_FAILED:{up.stderr.strip()[:400]}")
-        for _ in range(60):
-            probe = _compose(
-                compose_file,
-                args.project,
-                "exec",
-                "-T",
-                "postgres",
-                "pg_isready",
-                "-U",
-                "trader",
-                "-d",
-                "trading",
-            )
-            if probe.returncode == 0:
-                break
-            time.sleep(1)
-        else:
-            raise RuntimeError("POSTGRES_NOT_READY")
+        _wait_for_database(compose_file, args.project)
 
         for script in ("001_trading.sql", "003_query_projections.sql"):
             sql = (ROOT / "trader" / "trading" / script).read_text(encoding="utf-8")
