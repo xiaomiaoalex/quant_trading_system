@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -79,15 +80,70 @@ def test_safe_origin_accepts_only_loopback_http():
     assert smoke._safe_origin("https://127.0.0.1:18080") is None
 
 
+def _frontend(relative: str) -> str:
+    return (ROOT / "Frontend" / relative).read_text(encoding="utf-8")
+
+
+def _route_constants(source: str, name: str) -> set[str]:
+    match = re.search(name + r"\s*=\s*\[(.*?)\]\s*as const", source, re.DOTALL)
+    assert match is not None, f"missing {name} in routeMigration.ts"
+    return set(re.findall(r"'([^']+)'", match.group(1)))
+
+
+def _parse_legacy_rule(source: str, path: str) -> tuple[str, list[str], bool]:
+    match = re.search(
+        r"\{\s*from:\s*'" + re.escape(path) + r"',(.*?)\n  \},",
+        source,
+        re.DOTALL,
+    )
+    assert match is not None, f"missing legacy route rule for {path}"
+    block = match.group(1)
+    to_match = re.search(r"to:\s*'([^']+)'", block)
+    query_match = re.search(r"preserveQuery:\s*\[([^\]]*)\]", block)
+    hash_match = re.search(r"keepHash:\s*(true|false)", block)
+    assert to_match is not None and query_match is not None and hash_match is not None
+    preserve = re.findall(r"'([^']+)'", query_match.group(1))
+    return to_match.group(1), preserve, hash_match.group(1) == "true"
+
+
 def test_default_browser_paths_match_the_current_frontend_routes():
-    source = (ROOT / "Frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
-    assert 'path="/research/data"' in source
-    assert 'path="/monitor"' in source
+    """The smoke defaults must use the real migration contract, not old page paths.
+
+    Runtime counterexamples for query/hash preservation live in
+    Frontend/tests/components/routeMigration.independent.test.tsx; this test
+    binds the Python smoke defaults to the same rule table and constants.
+    """
+    app = _frontend("src/App.tsx")
+    rules = _frontend("src/routes/routeMigration.ts")
+
+    # App renders the explicit migration table instead of re-declaring retired paths.
+    assert "LEGACY_ROUTE_RULES.map" in app
+    assert "<LegacyRedirect rule={rule} />" in app
+    for path in _route_constants(rules, "CANONICAL_ROUTES"):
+        assert f'path="{path}"' in app
+
+    # Real rule contract for the paths formerly used as smoke defaults.
+    assert _parse_legacy_rule(rules, "/research/data") == (
+        "/data",
+        ["dataset_id", "run_id", "job_id"],
+        True,
+    )
+    assert _parse_legacy_rule(rules, "/monitor") == ("/overview", [], True)
+
+    # Every legacy target stays inside the six domains or retained details.
+    allowed = _route_constants(rules, "CANONICAL_ROUTES") | _route_constants(
+        rules, "RETAINED_DETAIL_ROUTES"
+    )
+    for path in re.findall(r"from:\s*'([^']+)'", rules):
+        assert _parse_legacy_rule(rules, path)[0] in allowed
 
     smoke_source = (ROOT / "scripts" / "preview_browser_smoke.py").read_text(encoding="utf-8")
-    assert 'parser.add_argument("--deep-link", default="/research/data")' in smoke_source
-    assert 'parser.add_argument("--profile-path", default="/monitor")' in smoke_source
+    assert 'parser.add_argument("--deep-link", default="/data")' in smoke_source
+    assert 'parser.add_argument("--profile-path", default="/overview")' in smoke_source
+    assert 'parser.add_argument("--readonly-path", default="/health/trading")' in smoke_source
     assert 'parser.add_argument("--trading-path", default="/health/trading")' in smoke_source
+    assert 'default="/research/data"' not in smoke_source
+    assert 'default="/monitor"' not in smoke_source
     assert smoke.PROTECTED_READONLY_STATUSES == frozenset({200, 503})
 
 

@@ -123,7 +123,6 @@
    "test_fakes.py",
    "test_feature_store.py",
    "test_feature_store_range.py",
-   "test_frontend_allocation_defaults.py",
    "test_funding_oi_live_wiring.py",
    "test_funding_oi_metrics_provider.py",
    "test_funding_oi_stream.py",

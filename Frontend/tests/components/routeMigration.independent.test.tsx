@@ -106,6 +106,25 @@ describe('LegacyRedirect 运行行为', () => {
     expect(screen.getByTestId('hash').textContent).toBe('#gap')
   })
 
+  it('反例：/research/data 保留全部三个声明身份并丢弃未声明参数', () => {
+    renderRule(
+      '/research/data',
+      '/research/data?dataset_id=ds_deep&run_id=r1&job_id=j1&unrelated=x#gap',
+    )
+    expect(screen.getByTestId('pathname').textContent).toBe('/data')
+    expect(screen.getByTestId('search').textContent).toBe(
+      '?dataset_id=ds_deep&run_id=r1&job_id=j1',
+    )
+    expect(screen.getByTestId('hash').textContent).toBe('#gap')
+  })
+
+  it('反例：/monitor 丢弃查询参数但保留 hash', () => {
+    renderRule('/monitor', '/monitor?tab=alerts#top')
+    expect(screen.getByTestId('pathname').textContent).toBe('/overview')
+    expect(screen.getByTestId('search').textContent).toBe('')
+    expect(screen.getByTestId('hash').textContent).toBe('#top')
+  })
+
   it('把 /reports?run_id 迁移到 /research 并保留 run_id', () => {
     renderRule('/reports', '/reports?run_id=bt_1')
     expect(screen.getByTestId('pathname').textContent).toBe('/research')
