@@ -194,12 +194,12 @@ def evaluate_rendered(
         image = str(service.get("image") or "")
         if image.startswith(f"{values['QTS_PREVIEW_RUNTIME_IMAGE']}@sha256:"):
             problems.append(f"IMAGE_ID_RETAG:{name}")
-    bound_images = []
-    for name, service in services.items():
-        if not isinstance(service, dict) or name not in ("control", "research", "history"):
-            continue
-        if (service.get("labels") or {}).get("com.qts.preview.runtime_image_id"):
-            bound_images.append(service.get("image"))
+    bound_images = [
+        service.get("image")
+        for service in services.values()
+        if isinstance(service, dict)
+        and (service.get("labels") or {}).get("com.qts.preview.runtime_image_id")
+    ]
     summary["image_bindings_match"] = bool(bound_images) and all(
         image == expected_runtime for image in bound_images
     )

@@ -105,6 +105,9 @@ services:
     build: !reset null
 
   alert-sink:
+    <<: *preview-app
+    build: !reset null
+    image: ${QTS_PREVIEW_RUNTIME_IMAGE:?QTS_PREVIEW_RUNTIME_IMAGE must be an explicit image reference}
     labels:
       com.qts.preview.id: ${QTS_PREVIEW_ID:?QTS_PREVIEW_ID is required}
       com.qts.preview.commit: ${QTS_PREVIEW_COMMIT:?QTS_PREVIEW_COMMIT is required}

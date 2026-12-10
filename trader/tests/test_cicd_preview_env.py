@@ -122,7 +122,7 @@ def test_every_preview_app_service_declares_its_own_build_reset():
 
     Measured on the GitHub runner's Compose 2.38.2 and on the preview server's
     Compose 5.1.3: with the reset only in the x-preview-app anchor, control,
-    research and history retained the base ``build:`` block and the server-side
+    research, history and alert-sink retained the base ``build:`` block and the server-side
     no-build preflight stopped the preview. Host Compose 5.6.1 happens to honour
     the inherited reset, so a local render there is not sufficient evidence.
     """
@@ -132,7 +132,7 @@ def test_every_preview_app_service_declares_its_own_build_reset():
         for name, body in blocks.items()
         if any(line.strip() == "<<: *preview-app" for line in body)
     }
-    assert anchored == {"control", "research", "history"}
+    assert anchored == {"control", "research", "history", "alert-sink"}
     for name in sorted(anchored):
         assert any(line.strip() == "build: !reset null" for line in blocks[name]), (
             f"{name} inherits '<<: *preview-app' without a literal 'build: !reset null'; "
