@@ -682,20 +682,8 @@ jobs:
           docker compose -f compose.yml -f deploy/compose.preview.yml \
             --env-file reports/preview.env -p "$QTS_PR_PREVIEW_PROJECT" ps --format json \
             > reports/pr-preview-containers.json
-          python - <<'PY'
-          import json, os
-          rows = [json.loads(line) for line in open('reports/pr-preview-containers.json', encoding='utf-8') if line.strip()]
-          runtime, ui = os.environ['RUNTIME_ID'], os.environ['UI_ID']
-          ids = {
-              str(row.get('ID') or '').lower()
-              for row in rows
-              if isinstance(row, dict)
-          }
-          if runtime.lower() not in ids:
-              raise SystemExit('RUNTIME_IMAGE_ID_NOT_RUNNING')
-          if ui.lower() not in ids:
-              raise SystemExit('UI_IMAGE_ID_NOT_RUNNING')
-          PY
+          python scripts/verify_preview_running_images.py \
+            reports/pr-preview-containers.json --runtime-id "$RUNTIME_ID" --ui-id "$UI_ID"
 
       - name: Run the real-browser login smoke
         if: github.event_name == 'pull_request'

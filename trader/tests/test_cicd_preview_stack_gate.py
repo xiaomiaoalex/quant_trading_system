@@ -13,6 +13,37 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from scripts import validate_preview_stack as gate  # noqa: E402
+from scripts.verify_preview_running_images import verify_running_images  # noqa: E402
+
+
+def test_running_image_verification_uses_image_digests_not_container_ids():
+    runtime_id = "sha256:" + "a" * 64
+    ui_id = "sha256:" + "b" * 64
+    rows = []
+    for service, image_id in (
+        ("control", runtime_id),
+        ("research", runtime_id),
+        ("history", runtime_id),
+        ("alert-sink", runtime_id),
+        ("web", ui_id),
+    ):
+        labels = {"com.docker.compose.image": image_id}
+        if service != "web":
+            labels["com.qts.preview.runtime_image_id"] = runtime_id
+        rows.append(
+            {
+                "ID": "a12-digit-container-id",
+                "Service": service,
+                "State": "running",
+                "Labels": ",".join(f"{key}={value}" for key, value in labels.items()),
+            }
+        )
+    assert verify_running_images(rows, runtime_id=runtime_id, ui_id=ui_id) == []
+
+    rows[0]["Labels"] = rows[0]["Labels"].replace(runtime_id, "sha256:" + "c" * 64)
+    errors = verify_running_images(rows, runtime_id=runtime_id, ui_id=ui_id)
+    assert "IMAGE_ID_MISMATCH:control" in errors
+    assert "RUNTIME_IDENTITY_MISMATCH:control" in errors
 
 
 def _values() -> dict[str, str]:
