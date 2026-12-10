@@ -2814,7 +2814,8 @@ Binance 字段 `clientOrderId`、`orderId`、`executedQty` 只能在 `trader/ada
 | `POST` | `/v1/trading/control` | 控制命令：`BLOCK_NEW_RISK` / `RESUME_NEW_RISK` / `CANCEL_ALL` / `RECONNECT` / `RESOLVE` |
 | `POST` | `/v1/trading/allocations` | 显式 book 划拨命令（`ALLOCATE`）；`202 + CommandReceipt` |
 | `GET` | `/v1/trading/books?account_id=` | 逐 book 余额、持仓、预约、可用预算、权益与估值完整性 |
-| `GET` | `/v1/commands/{command_id}?account_id=` | 查询命令持久状态 |
+| `GET` | `/v1/commands?account_id=&limit=&offset=` | 最近持久命令列表（account 隔离、稳定排序、显式 `has_more`） |
+| `GET` | `/v1/commands/{command_id}?account_id=` | 查询命令持久状态、时间、原因、关联与子命令 |
 | `GET` | `/v1/trading/orders/{cl_ord_id}?account_id=` | 查询订单与剩余数量 |
 | `GET` | `/v1/trading/accounts/{account_id}/risk` | `AccountRiskView`，含 `venue_balances` 与 `balance_differences` |
 | `GET` | `/v1/trading/metrics?account_id=` | UNKNOWN 命令、未补齐成交、余额异常、预约、对账年龄、outbox 积压、`venue_balances`、`balance_differences` |
@@ -2834,6 +2835,27 @@ Binance 字段 `clientOrderId`、`orderId`、`executedQty` 只能在 `trader/ada
   前端刷新后以此恢复内存 CSRF token；开发免登录模式返回空 token；校验失败清除旧 token。
 - `/health/live`、`/health/ready`、`/health/trading` 分别表示进程存活、API 可服务、交易就绪；交易未就绪返回 `503 + reasons`。
 - `CANCEL_ALL` 必须为每个活动订单调用同一 `cancel()` 执行入口，子命令 ID 为 `{control_command_id}:{cl_ord_id}`；任一子撤单 `UNKNOWN` 时控制命令保持 `UNKNOWN`，不得显示全部已撤销。
+- `GET /v1/commands` 的响应为 `{items,total,limit,offset,has_more}`；`limit` 1..200，默认 50，
+  仅返回该 `account_id` 的命令。排序为已知 `created_at_ms` 新的在前，未知时间在后，同时间按
+  `command_id` 升序；`has_more` 表示还有更早记录，不能把截断结果当作完整历史。
+- 命令投影字段：`command_id`、`cl_ord_id`、`kind`、`action`、`status`、`error`、`actor`、
+  `order_status`、`reason`、`resolution_code`、`evidence`、`created_at_ms`、`updated_at_ms`、
+  `parent_command_id`、`children[]`（`command_id`/`cl_ord_id`/`status`/`error`/`order_status`）。
+  时间只来自持久事件 trace；缺失为 `null`，不得填 0。`reason` 只来自持久控制请求；
+  CANCEL_ALL 的父状态不等于子撤单结果，UI 必须逐子显示部分/失败/未知。
+- `children[]` 只包含 CANCEL_ALL 受理时真实生成并持久化的 CANCEL 子命令：父命令必须是
+  `CONTROL + CANCEL_ALL`，子命令 `kind=CANCEL`、`command_id` 必须等于
+  `{parent_command_id}:{child.cl_ord_id}`，且 `cl_ord_id` 必须属于该 CANCEL_ALL 受理时
+  持久化的 `active_orders` 捕获集；`parent_command_id` 用同一规则反推。
+  父 `command_id` 允许包含 `:`；反推必须按完整 `:{cl_ord_id}` 后缀精确匹配，不得用
+  `split(":")` 取第一段，也不得凭任意命令名的字符串前缀或形状相同的 ID 推断父子关联。
+- `POST /v1/trading/control` 可带 `reason`（最多 500 字符），服务将其作为控制请求持久化原因，
+  对 BLOCK_NEW_RISK、RESUME_NEW_RISK、CANCEL_ALL、RECONNECT、RESOLVE 均适用（RESOLVE 仍必须带
+  `code` 与结构化 `evidence`，证据规则见 13.4）。提供的 reason 参与命令幂等身份；同一 command_id
+  携带不同 reason 视为冲突，不得静默丢弃。
+- Execution 在 `resume_queued` 重放 `QUEUED` 控制命令时，必须从持久
+  `control.requests[command_id].reason` 重建与受理时相同的幂等身份；不得因省略 reason 触发
+  `COMMAND_ID_REUSED_WITH_DIFFERENT_PARAMETERS` 而让命令永久停在 `QUEUED`。
 - `BLOCK_NEW_RISK` 只阻断新增风险，查询和撤单仍可用；`RESUME_NEW_RISK` 解除人工阻断，但不能覆盖对账、余额或未知订单差异。
 - `ALLOCATE` 与 `RESOLVE` 都是持久命令：控制面只做结构检查并落 `QUEUED`，执行面在账户事务中校验余额/证据后应用。
   划拨不改变账户总额，未划拨资产始终保留在 `UNALLOCATED`。

@@ -68,6 +68,7 @@ class ControlRequest(BaseModel):
     # the command; the execution process checks the evidence and applies it.
     code: str = ""
     evidence: dict | None = None
+    reason: str = Field(default="", max_length=500)
     actor: str | None = None
 
 
@@ -219,22 +220,44 @@ async def cancel_order(cl_ord_id: str, payload: CancelRequest, request: Request)
 @router.post("/v1/trading/control", status_code=202)
 async def control_action(payload: ControlRequest, request: Request):
     try:
+        evidence = payload.evidence
+        if payload.reason:
+            merged = dict(evidence or {})
+            merged.setdefault("reason", payload.reason)
+            evidence = merged
         receipt = await _executor(request).control(
             payload.command_id,
             payload.account_id,
             payload.action,
             actor=request.state.actor,
             code=payload.code,
-            evidence=payload.evidence,
+            evidence=evidence,
         )
     except Exception as exc:
         raise _handle(exc) from exc
     return _receipt(receipt)
 
 
+@router.get("/v1/commands")
+async def list_commands(
+    request: Request,
+    account_id: str = Query(...),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+):
+    """Recent durable commands for one account, newest known event first."""
+    try:
+        return await _service(request).list_commands(account_id, limit=limit, offset=offset)
+    except Exception as exc:
+        raise _handle(exc) from exc
+
+
 @router.get("/v1/commands/{command_id}")
 async def get_command(command_id: str, request: Request, account_id: str = Query(...)):
-    record = await _service(request).command(account_id, command_id)
+    try:
+        record = await _service(request).command(account_id, command_id)
+    except Exception as exc:
+        raise _handle(exc) from exc
     if record is None:
         raise HTTPException(status_code=404, detail="Command not found")
     return record

@@ -364,7 +364,10 @@ class TradingService:
                 # owner when the command is applied.
                 raise TradingError("RESOLVE_REQUIRES_EVIDENCE")
         payload: dict[str, Any] = {"account_id": account_id, "action": action}
-        if action in {"BLOCK_NEW_RISK", "RESUME_NEW_RISK"} and isinstance(evidence, dict):
+        # A supplied reason is part of the command identity and audit trail for
+        # every control action. Silently dropping it for CANCEL_ALL/RECONNECT
+        # would make the persisted reason disagree with the accepted request.
+        if isinstance(evidence, dict):
             reason = str(evidence.get("reason") or "").strip()
             if reason:
                 payload["reason"] = reason
@@ -405,7 +408,7 @@ class TradingService:
                     state.control["requests"][command_id]["evidence"] = (
                         json_value(evidence) if evidence is not None else None
                     )
-                elif payload.get("reason"):
+                if payload.get("reason"):
                     state.control["requests"][command_id]["reason"] = payload["reason"]
                 requested_payload: dict[str, Any] = {
                     "action": action,
@@ -508,12 +511,19 @@ class TradingService:
                             await self._apply_resolve_command(account_id, record, request)
                         )
                     else:
+                        # The accepted payload hash includes the reason. In the
+                        # split Control/Execution topology the control intent is
+                        # persisted by another process, so resuming without the
+                        # persisted reason would look like the same command id
+                        # with different parameters and wedge it in QUEUED.
+                        persisted_reason = str(request.get("reason") or "")
                         receipts.append(
                             await self.control(
                                 record.command_id,
                                 account_id,
                                 request["action"],
                                 actor=record.actor,
+                                evidence={"reason": persisted_reason} if persisted_reason else None,
                                 _resume=True,
                             )
                         )
@@ -1044,14 +1054,132 @@ class TradingService:
         record = state.commands.get(command_id)
         if record is None:
             return None
+        return self._command_projection(state, record)
+
+    async def list_commands(
+        self, account_id: str, limit: int = 50, offset: int = 0
+    ) -> dict[str, Any]:
+        """Return a stable, account-scoped projection of durable commands.
+
+        No new persistence: timestamps and reason come from the command's
+        persisted event trace and the durable control request. Commands with no
+        event trace keep null time rather than a fabricated zero.
+        """
+        state = await self.store.read(account_id)
+        rows = [self._command_projection(state, record) for record in state.commands.values()]
+        rows.sort(
+            key=lambda row: (
+                row["created_at_ms"] is None,
+                -(row["created_at_ms"] or 0),
+                row["command_id"],
+            )
+        )
+        total = len(rows)
+        page = rows[offset : offset + limit]
+        return {
+            "items": page,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(page) < total,
+        }
+
+    def _command_projection(self, state, record) -> dict[str, Any]:
+        requests = state.control.get("requests") or {}
+        request = requests.get(record.command_id) if isinstance(requests, dict) else {}
+        if not isinstance(request, dict):
+            request = {}
+        action = request.get("action") if record.kind == "CONTROL" else record.kind
+        evidence = request.get("evidence")
+        if not isinstance(evidence, dict):
+            evidence = None
+        reason = request.get("reason")
+        if not reason and evidence:
+            reason = evidence.get("reason")
+        reason = str(reason) if reason else None
+        associated = [
+            event
+            for event in state.events
+            if str((event.get("payload") or {}).get("command_id") or "") == record.command_id
+            or str(event.get("trace_id") or "") == record.command_id
+        ]
+        times = sorted(
+            int(event["occurred_at_ms"])
+            for event in associated
+            if isinstance(event.get("occurred_at_ms"), int) and event["occurred_at_ms"] > 0
+        )
+        is_cancel_all = (
+            record.kind == "CONTROL"
+            and isinstance(request, dict)
+            and request.get("action") == "CANCEL_ALL"
+        )
+        captured_orders: set[str] = set()
+        if isinstance(request, dict):
+            active = request.get("active_orders")
+            if isinstance(active, list):
+                captured_orders = {str(item) for item in active}
+        # Child links come from the durable CANCEL command created for an order
+        # captured at acceptance, not from an arbitrary command name that
+        # happens to share the "{parent}:{cl_ord_id}" prefix.
+        child_ids = sorted(
+            command_id
+            for command_id, child in state.commands.items()
+            if is_cancel_all
+            and child.kind == "CANCEL"
+            and child.cl_ord_id in captured_orders
+            and command_id == f"{record.command_id}:{child.cl_ord_id}"
+        )
+        children = [self._command_child(state, state.commands[child_id]) for child_id in child_ids]
+        parent_command_id = None
+        # Match the exact "{parent}:{cl_ord_id}" suffix instead of splitting on
+        # the first colon: the client-controlled parent command id may itself
+        # contain colons, and the association must stay symmetric with the
+        # children list above.
+        child_suffix = f":{record.cl_ord_id}" if record.cl_ord_id else ""
+        if record.kind == "CANCEL" and child_suffix and record.command_id.endswith(child_suffix):
+            prefix = record.command_id[: -len(child_suffix)]
+            parent = state.commands.get(prefix)
+            parent_request = requests.get(prefix) if isinstance(requests, dict) else None
+            parent_captured: set[str] = set()
+            if isinstance(parent_request, dict):
+                active = parent_request.get("active_orders")
+                if isinstance(active, list):
+                    parent_captured = {str(item) for item in active}
+            if (
+                parent is not None
+                and parent.kind == "CONTROL"
+                and isinstance(parent_request, dict)
+                and parent_request.get("action") == "CANCEL_ALL"
+                and record.cl_ord_id in parent_captured
+            ):
+                parent_command_id = prefix
         order = state.orders.get(record.cl_ord_id)
         return {
             "command_id": record.command_id,
             "cl_ord_id": record.cl_ord_id,
             "kind": record.kind,
+            "action": action or record.kind,
             "status": record.status,
             "error": record.error,
             "actor": record.actor,
+            "order_status": order.status if order else "",
+            "reason": reason,
+            "resolution_code": request.get("code") if record.kind == "CONTROL" else None,
+            "evidence": evidence,
+            "created_at_ms": times[0] if times else None,
+            "updated_at_ms": times[-1] if times else None,
+            "parent_command_id": parent_command_id,
+            "children": children,
+        }
+
+    @staticmethod
+    def _command_child(state, record) -> dict[str, Any]:
+        order = state.orders.get(record.cl_ord_id)
+        return {
+            "command_id": record.command_id,
+            "cl_ord_id": record.cl_ord_id,
+            "status": record.status,
+            "error": record.error,
             "order_status": order.status if order else "",
         }
 

@@ -10,15 +10,17 @@
  */
 import { render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter } from 'react-router-dom'
 import type { ReactElement } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ConsoleOverview } from '@/pages/ConsoleOverview'
-import { ConsoleRisk } from '@/pages/ConsoleRisk'
 import { ConsoleStrategies } from '@/pages/ConsoleStrategies'
+import { ConsoleRisk } from '@/pages/ConsoleRisk'
 import { ConsoleTrading } from '@/pages/ConsoleTrading'
 import { useStrategyRegistry, useLoadedStrategies } from '@/hooks'
 import { useConsoleFoundation } from '@/hooks/useConsoleFoundation'
 import { apiGet } from '@/api/client'
+import { tradingAPI } from '@/api/trading'
 import { reconcileAPI } from '@/api/reconcile'
 import type { AccountRiskView } from '@/types'
 import type { ReconcileReport } from '@/types/reconcile'
@@ -77,6 +79,20 @@ vi.mock('@/api/reconcile', () => ({
   },
 }))
 
+vi.mock('@/api/trading', () => ({
+  tradingAPI: {
+    listCommands: vi.fn().mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 50,
+      offset: 0,
+      has_more: false,
+    }),
+    getCommand: vi.fn(),
+    controlCommand: vi.fn(),
+  },
+}))
+
 const mockedRegistry = vi.mocked(useStrategyRegistry)
 const mockLoaded = vi.mocked(useLoadedStrategies)
 const mockedUseConsoleFoundation = vi.mocked(useConsoleFoundation)
@@ -117,9 +133,13 @@ function queryResult<T>(data: T) {
   }
 }
 
-function renderPage(ui: ReactElement) {
+function renderPage(ui: ReactElement, entry = '/') {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  return render(<QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>)
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={[entry]}>{ui}</MemoryRouter>
+    </QueryClientProvider>,
+  )
 }
 
 describe('策略页：真实目录对象与无可达退休生命周期写入口（READ-01）', () => {
@@ -181,6 +201,72 @@ describe('策略页：真实目录对象与无可达退休生命周期写入口�
       expect(screen.queryByRole('link', { name: new RegExp(label) })).toBeNull()
     }
     expect(screen.queryByRole('form')).toBeNull()
+  })
+})
+
+describe('风险命令页：URL 命令选择恢复（RISK-06）', () => {
+  beforeEach(() => {
+    mockedUseConsoleFoundation.mockReset()
+    mockedUseConsoleFoundation.mockReturnValue({
+      facts: factsFor('acct-independent'),
+      health: null,
+      isLoading: false,
+      factsError: null,
+      healthError: null,
+      refetch: vi.fn().mockResolvedValue(undefined),
+    })
+    mockedApiGet.mockReset()
+    mockedApiGet.mockResolvedValue(contractRiskView())
+  })
+
+  it('keeps BLOCK available when Execution facts are unavailable but Control reports the account', async () => {
+    mockedUseConsoleFoundation.mockReturnValue({
+      facts: null,
+      health: {
+        status: 'blocked',
+        ready: false,
+        reasons: ['EXECUTION_UNAVAILABLE'],
+        account_id: 'acct-control',
+        release: { release_id: '', commit: '', image_digest: '', environment: '' },
+      },
+      isLoading: false,
+      factsError: 'Execution facts unavailable',
+      healthError: null,
+      refetch: vi.fn().mockResolvedValue(undefined),
+    })
+    mockedApiGet.mockResolvedValue(contractRiskView())
+    renderPage(<ConsoleRisk />)
+
+    const block = await screen.findByRole('button', { name: /阻断新增风险/ })
+    expect(block).toBeEnabled()
+  })
+
+  it('restores the selected command from command_id in the URL', async () => {
+    vi.mocked(tradingAPI.getCommand).mockResolvedValue({
+      command_id: 'ctl-block',
+      cl_ord_id: '',
+      kind: 'CONTROL',
+      action: 'BLOCK_NEW_RISK',
+      status: 'CONFIRMED',
+      error: '',
+      actor: 'owner',
+      order_status: '',
+      reason: 'maintenance',
+      resolution_code: null,
+      evidence: null,
+      created_at_ms: 1_700_000_000_000,
+      updated_at_ms: 1_700_000_000_000,
+      parent_command_id: null,
+      children: [],
+    })
+    renderPage(<ConsoleRisk />, '/risk?command_id=ctl-block')
+
+    expect(await screen.findByText('命令详情')).toBeDefined()
+    expect(await screen.findByText(/maintenance/)).toBeDefined()
+    expect(vi.mocked(tradingAPI.getCommand)).toHaveBeenCalledWith(
+      'ctl-block',
+      'acct-independent',
+    )
   })
 })
 

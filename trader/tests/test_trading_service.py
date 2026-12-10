@@ -846,6 +846,7 @@ async def test_cancel_all_uses_the_same_cancel_entry_and_preserves_unknown_state
     exchange = FakeExchange()
     service = make_service(exchange)
     await bootstrap(service)
+    await service.control("ctl-resume", "acct", "RESUME_NEW_RISK", actor="owner")
     first = await service.place(command(command_id="a"))
     second = await service.place(command(command_id="b"))
 
@@ -1123,3 +1124,235 @@ async def test_allocation_waits_for_the_first_reconciliation_before_moving_asset
     assert state.commands["alloc-1"].status == "CONFIRMED"
     assert state.books["book:test"].balances["USDT"] == Decimal("100")
     assert [item.status for item in after] == ["CONFIRMED"]
+
+
+@pytest.mark.asyncio
+async def test_command_projection_keeps_persisted_actor_time_reason_and_children():
+    service = make_service()
+    await bootstrap(service)
+
+    blocked = await service.control(
+        "ctl-block",
+        "acct",
+        "BLOCK_NEW_RISK",
+        actor="owner",
+        evidence={"reason": "operator maintenance"},
+    )
+    assert blocked.status == "CONFIRMED"
+
+    listing = await service.list_commands("acct", limit=50, offset=0)
+    row = next(item for item in listing["items"] if item["command_id"] == "ctl-block")
+    assert row["action"] == "BLOCK_NEW_RISK"
+    assert row["reason"] == "operator maintenance"
+    assert row["actor"] == "owner"
+    assert row["created_at_ms"] == 1_000_000
+    assert row["updated_at_ms"] >= row["created_at_ms"]
+    assert row["created_at_ms"] != 0
+
+    await service.control("ctl-resume", "acct", "RESUME_NEW_RISK", actor="owner")
+    first = await service.place(command(command_id="a"))
+    second = await service.place(command(command_id="b"))
+    await service.control("ctl-cancel-all", "acct", "CANCEL_ALL", actor="owner")
+
+    parent = await service.command("acct", "ctl-cancel-all")
+    assert parent["action"] == "CANCEL_ALL"
+    assert parent["parent_command_id"] is None
+    assert {item["cl_ord_id"] for item in parent["children"]} == {
+        first.cl_ord_id,
+        second.cl_ord_id,
+    }
+    assert all(item["status"] == "CONFIRMED" for item in parent["children"])
+
+    child_id = parent["children"][0]["command_id"]
+    child = await service.command("acct", child_id)
+    assert child["parent_command_id"] == "ctl-cancel-all"
+    assert child["cl_ord_id"] == parent["children"][0]["cl_ord_id"]
+
+    other = await service.list_commands("other", limit=50, offset=0)
+    assert other["items"] == []
+    assert await service.command("other", "ctl-block") is None
+
+
+@pytest.mark.asyncio
+async def test_command_list_pagination_is_stable_and_discloses_more():
+    service = make_service()
+    await bootstrap(service)
+    for index in range(3):
+        await service.control(
+            f"ctl-{index}",
+            "acct",
+            "BLOCK_NEW_RISK",
+            actor="owner",
+            evidence={"reason": f"r{index}"},
+        )
+
+    first = await service.list_commands("acct", limit=2, offset=0)
+    assert first["total"] == 3
+    assert first["has_more"] is True
+    assert len(first["items"]) == 2
+    assert [item["command_id"] for item in first["items"]] == ["ctl-0", "ctl-1"]
+
+    second = await service.list_commands("acct", limit=2, offset=2)
+    assert second["has_more"] is False
+    assert [item["command_id"] for item in second["items"]] == ["ctl-2"]
+
+
+@pytest.mark.asyncio
+async def test_command_projection_does_not_infer_children_from_a_name_prefix():
+    service = make_service()
+    await bootstrap(service)
+    # A client-controlled PLACE id must not become a CANCEL_ALL child merely
+    # because it shares the "{parent}:{cl_ord_id}" spelling.
+    await service.place(command(command_id="parent-1:not-a-child"))
+    await service.control("parent-1", "acct", "BLOCK_NEW_RISK", actor="owner")
+
+    parent = await service.command("acct", "parent-1")
+    assert parent["children"] == []
+    fake_child = await service.command("acct", "parent-1:not-a-child")
+    assert fake_child["parent_command_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_command_projection_requires_a_child_to_be_in_the_captured_active_orders():
+    service = make_service()
+    await bootstrap(service)
+    first = await service.place(command(command_id="a"))
+    second = await service.place(command(command_id="b"))
+    await service.control("ctl-all", "acct", "CANCEL_ALL", actor="owner")
+
+    later = await service.place(command(command_id="c"))
+    # An order placed after CANCEL_ALL acceptance was never captured by it.
+    # A manual cancel that copies the canonical child id must not become a child.
+    await service.cancel(f"ctl-all:{later.cl_ord_id}", "acct", later.cl_ord_id, actor="owner")
+
+    parent = await service.command("acct", "ctl-all")
+    assert {child["cl_ord_id"] for child in parent["children"]} == {
+        first.cl_ord_id,
+        second.cl_ord_id,
+    }
+    manual = await service.command("acct", f"ctl-all:{later.cl_ord_id}")
+    assert manual["parent_command_id"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["CANCEL_ALL", "RECONNECT"])
+async def test_control_reason_is_persisted_for_cancel_all_and_reconnect(action):
+    service = make_service()
+    await bootstrap(service)
+    await service.control(
+        f"ctl-{action}",
+        "acct",
+        action,
+        actor="owner",
+        evidence={"reason": f"why {action}"},
+    )
+    row = await service.command("acct", f"ctl-{action}")
+    assert row["reason"] == f"why {action}"
+
+
+def split_services(exchange=None, store=None):
+    """Production topology: Control accepts with defer_send, Execution drains."""
+    shared_store = store or MemoryTradingStore()
+    policy = RiskPolicy(fee_rate=Decimal("0.001"))
+    control = TradingService(
+        store=shared_store,
+        exchange=FakeExchange(),
+        policy=policy,
+        clock=Clock(),
+        defer_send=True,
+    )
+    execution = TradingService(
+        store=shared_store,
+        exchange=exchange or FakeExchange(),
+        policy=policy,
+        clock=Clock(),
+    )
+    return control, execution
+
+
+@pytest.mark.asyncio
+async def test_deferred_reason_control_commands_resume_across_the_split_topology():
+    control, execution = split_services()
+    await bootstrap(execution)
+
+    blocked = await control.control(
+        "ctl-block",
+        "acct",
+        "BLOCK_NEW_RISK",
+        actor="owner",
+        evidence={"reason": "operator maintenance"},
+    )
+    assert blocked.status == "QUEUED"
+
+    receipts = await execution.resume_queued("acct")
+    assert [(item.command_id, item.status) for item in receipts] == [("ctl-block", "CONFIRMED")]
+    state = await execution.store.read("acct")
+    assert state.control["new_risk_blocked"] is True
+    with pytest.raises(NotReady):
+        await execution.place(command(command_id="while-blocked"))
+
+    resumed = await control.control(
+        "ctl-resume",
+        "acct",
+        "RESUME_NEW_RISK",
+        actor="owner",
+        evidence={"reason": "maintenance finished"},
+    )
+    assert resumed.status == "QUEUED"
+    receipts = await execution.resume_queued("acct")
+    assert [(item.command_id, item.status) for item in receipts] == [("ctl-resume", "CONFIRMED")]
+    state = await execution.store.read("acct")
+    assert (await execution.risk_view("acct")).ready is True
+    allowed = await execution.place(command(command_id="after-resume"))
+    assert allowed.status == "CONFIRMED"
+
+
+@pytest.mark.asyncio
+async def test_deferred_reason_cancel_all_is_applied_and_does_not_stop_the_drain():
+    exchange = FakeExchange()
+    control, execution = split_services(exchange)
+    await bootstrap(execution)
+    order = await execution.place(command(command_id="order-1"))
+
+    blocked = await control.control(
+        "ctl-block",
+        "acct",
+        "BLOCK_NEW_RISK",
+        actor="owner",
+        evidence={"reason": "operator maintenance"},
+    )
+    cancelled = await control.control(
+        "ctl-cancel-all",
+        "acct",
+        "CANCEL_ALL",
+        actor="owner",
+        evidence={"reason": "cancel while blocked"},
+    )
+    assert [blocked.status, cancelled.status] == ["QUEUED", "QUEUED"]
+
+    # Before the fix the first reason-bearing control command raised Conflict
+    # and aborted the whole drain, so the later CANCEL_ALL never ran.
+    receipts = await execution.resume_queued("acct")
+    assert {item.command_id: item.status for item in receipts} == {
+        "ctl-block": "CONFIRMED",
+        "ctl-cancel-all": "CONFIRMED",
+    }
+    assert {cl_ord_id for cl_ord_id, _ in exchange.cancelled} == {order.cl_ord_id}
+    state = await execution.store.read("acct")
+    child = state.commands[f"ctl-cancel-all:{order.cl_ord_id}"]
+    assert child.status == "CONFIRMED"
+    assert state.control["requests"]["ctl-cancel-all"]["reason"] == "cancel while blocked"
+
+
+@pytest.mark.asyncio
+async def test_command_projection_links_a_child_when_the_parent_id_contains_a_colon():
+    service = make_service()
+    await bootstrap(service)
+    order = await service.place(command(command_id="order-1"))
+    await service.control("ops:cancel:1", "acct", "CANCEL_ALL", actor="owner")
+
+    child_id = f"ops:cancel:1:{order.cl_ord_id}"
+    parent = await service.command("acct", "ops:cancel:1")
+    assert [item["command_id"] for item in parent["children"]] == [child_id]
+    child = await service.command("acct", child_id)
+    assert child["parent_command_id"] == "ops:cancel:1"

@@ -942,6 +942,11 @@ flowchart TB
 - `trading_executions` / `trading_ledger` / `trading_events` 是**追加事实**，用于审计与重放证据，
   但**无法单独重建**余额、持仓与预约。
 - `trading_commands` / `trading_order_projection` 是**可重建查询投影**。
+- 风险工作台的命令列表/详情直接投影账户快照中的 durable `commands`、`control.requests` 与 `events`：
+  时间、原因、父子撤单关联来自既有持久事实，不新增表、不把 Control 本地配置当执行事实。
+- Control/Execution 分离时，Execution 的 `resume_queued` 从持久
+  `control.requests[command_id].reason` 重建控制命令的幂等身份；reason 参与哈希，省略会让
+  已受理命令永久停在 `QUEUED`。
 - 因此后续阶段**不引入事件溯源框架、不重写持久化形态**；新增的是账户快照内的字段与投影，
   不是新的真相源。
 

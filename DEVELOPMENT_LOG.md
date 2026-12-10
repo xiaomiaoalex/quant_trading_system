@@ -1739,3 +1739,165 @@
   网络错误、非 APIError、格式异常和未知码均保留 unknown。
 - history/research 四个写入 hook 共用同一分类器；父级 16 例与白名单/未知码契约矩阵已转永久测试。
 - 本轮先定稿源码与开发日志，再冻结源清单；测试员与 fresh reviewer 均绑定同一源摘要。
+
+## 2026-12-01 风险—命令闭环阶段实现
+
+- 后端新增 `GET /v1/commands` 账户隔离列表与增强详情投影：只读取既有 durable `commands`、
+  `control.requests` 与 `events`；时间/原因/actor/父子关联来自持久事实，缺失时间为 null，
+  不新增表或事件总线。列表 `limit 1..200`、`offset`、`has_more`，已知时间倒序、同时间按
+  command_id 升序；`CANCEL_ALL` 投影 children 的逐子状态。
+- `POST /v1/trading/control` 增加持久 `reason` 输入（BLOCK/RESUME）；RESOLVE 仍只接受真实
+  code 与结构化 evidence。认证、CSRF、租约、策略准入不变。
+- 前端风险页新增命令工作台：BLOCK/RESUME/CANCEL_ALL/RECONNECT 确认框写清实际效果，
+  stable command_id、防双击、无自动写重试；未知响应保留原 ID 并禁止新意图，查询同一命令。
+  命令受理状态与订单/风险效果分列，CANCEL_ALL 逐子显示 partial/unknown；RESOLVE 只列风险事实
+  中真实可人工解除的 code，BALANCE_MISMATCH 提交精确差异证据，不提供任意 JSON 解锁。
+- 命令详情写入 URL `?command_id=`，刷新/重登可从账户列表恢复；404、网络错误、DTO 错误与
+  无数据分别显示。Execution facts 不可用时仍可使用 Control health 的 account 发起 BLOCK/撤单。
+- 查看/契约/架构文档同步：`GET /v1/commands`、投影字段、原因/时间/父子语义，以及
+  “命令状态不等于效果事实”的前端边界。
+- 验证：前端 typecheck、lint（0 errors/7 existing warnings）、coverage 35 files/278 tests、
+  build 均通过；后端风险/命令/共享交易相关 173 tests、P0 99 tests、Ruff check/format 通过。
+  无新增持久化行为，隔离 PG 标 N/A；真实浏览器/服务器预览/Demo/Live 与真实账户操作未执行。
+
+
+## 2026-12-06 预览换版双实例残留根因与防复发门禁
+
+- 背景：用户在 `my-server` 上发现 `qts-branch-preview`（11-12，commit 8f1d76ab）与
+  `qts-preview-b638de2`（11-15，commit b638de29）两套 QTS preview 同时 healthy 运行
+  两周，要求查清为什么部署新实例时旧实例没被删除并防止复发。
+- 根因（证据来自服务器部署目录与脚本）：两次部署是彼此独立的一次性任务，各自用
+  独立 Compose project、目录、端口（18080/18085 与 18081/18086）和独立数据卷；
+  11-15 的 `server_preview.py` 在 prepare 时记录 `existing-before.json`，在 verify 时
+  断言 `existing_changes` 为空，即把"既有容器完全不变"作为验收条件，结构上不可能
+  停止旧实例。`deploy/compose.preview.yml` 与 `BRANCH_PREVIEW_RUNBOOK.md` 只规定
+  单一预览 project 的启动/停止，没有"换版前先退休旧实例"的步骤。11-14 的
+  `qts-preview-2f5a3d5` 因 build reset 未生效被 `BLOCKED_BEFORE_START`，未启动，
+  与本次残留无关。
+- 决策：同一主机同一时刻只允许一个 running 的预览 project；换版前先 `stop` 旧实例
+  （保留卷，禁止 `down -v`），再运行 fail-closed 独占门禁，门禁失败不得 `up`。
+- 改动：
+  - 新增 `scripts/preview_supersede.py`：识别 `qts-preview*`/`qts-branch-preview*`
+    Compose project，报告 `STALE_PREVIEW_PROJECT` 与 `PREVIEW_PROJECT_UNKNOWN`；
+    Hermes/server-egress 等非预览 project 与无标签 sidecar 不在范围内。
+  - 新增 `trader/tests/test_cicd_preview_supersede.py`（12 项，含 docker ps 的
+    "Up 3 weeks (healthy)" 状态文本回归），登记到 `ci/test_manifest.json` 的 offline 组。
+  - `docs/BRANCH_PREVIEW_RUNBOOK.md` 新增 6.1 节与相关文件表条目。
+- 验证：
+  - TDD 红灯：`ModuleNotFoundError: scripts.preview_supersede` 先失败，再实现至绿。
+  - `python -m pytest -q trader/tests/test_cicd_preview_supersede.py` -> 12 passed。
+  - `python -m pytest -q trader/tests/test_cicd_preview_env.py trader/tests/test_cicd_preview_stack_gate.py trader/tests/test_cicd_preview_supersede.py` -> 31 passed。
+  - 对服务器实时容器清单求值 -> `['STALE_PREVIEW_PROJECT:qts-branch-preview', 'STALE_PREVIEW_PROJECT:qts-preview-b638de2']`，门禁正确复现事故。
+- 风险/遗留：本次只交付门禁与文档，未停止服务器上任何已有容器（停旧实例属于对外变更，
+  需用户明确授权）。后续每次预览换版必须把门禁输出作为证据留档；现有两套残留仍待处理。
+- 关联文档：`docs/BRANCH_PREVIEW_RUNBOOK.md`、`ci/test_manifest.json`
+
+## 2026-12-07 停止残留预览并接入启动前独占门禁
+
+- 背景：用户授权停止服务器上残留的 `qts-branch-preview`，并批准把独占门禁接入部署流程。
+- 改动：
+  - 在 `my-server` 执行 `docker compose -p qts-branch-preview stop`，6 个容器全部 `Exited`，
+    端口 18080 关闭，卷与容器保留（未 `down -v`）；`qts-preview-b638de2` 6 个容器仍 healthy，
+    18081 返回 200。
+  - `scripts/validate_preview_env.py` 新增 `--check-supersede`：从 env 读取
+    `QTS_PREVIEW_COMPOSE_PROJECT`，调用 `scripts.preview_supersede.collect_containers` 检查
+    Docker 上是否仍有其它 running 的预览 project，发现即报 `STALE_PREVIEW_PROJECT` 并非零退出；
+    Docker 采集失败 fail-closed。
+  - 手册 6.1 节把 `--check-supersede` 列为每次启动前必跑的强制前置条件。
+- 验证：
+  - `python -m pytest -q trader/tests/test_cicd_preview_supersede.py trader/tests/test_cicd_preview_env.py trader/tests/test_cicd_preview_stack_gate.py` -> 33 passed。
+  - 停止后对服务器实时容器清单运行门禁 -> `[]`（转绿）。
+  - 端到端：用示例 env（目标 `qts-branch-preview`）对停止后的真实容器快照校验 ->
+    `['STALE_PREVIEW_PROJECT:qts-preview-b638de2']`，门禁能正确拦截"旧实例未停就启新"。
+- 风险/遗留：服务器上的一次性脚本 `/home/alex/qts-preview-b638de2/server_preview.py` 仍是旧副本，
+  未同步本地改动；后续新部署应从仓库最新代码生成该脚本或直接使用 `--check-supersede`。
+- 关联文档：`docs/BRANCH_PREVIEW_RUNBOOK.md`
+
+## 2026-12-09 风险—命令闭环独立测试 round 1 修复
+
+- 独立测试员（原会话 720afa72，未新建）报告 FAIL，finding：
+  RC-01 父子关联用命令名前缀伪造（High）；RC-02 CANCEL_ALL/RECONNECT 的 reason 被静默丢弃
+  （Medium）；RC-03 命令详情存储故障返回 500 而列表返回 503（Low）；RC-04 候选清单未覆盖
+  工作区全部 tracked/untracked 改动（Medium）；RC-05 摘要算法描述与 Ruff 证据口径不成立
+  （Medium）。
+- 修复：
+  - RC-01：`_command_projection` 只在父命令为 `CONTROL + CANCEL_ALL` 时收集子命令，子命令必须
+    `kind=CANCEL` 且 `command_id == "{parent}:{child.cl_ord_id}"`；`parent_command_id` 用同一
+    规则反推。任意命令名（含客户端可控的 PLACE id）不再被当成子撤单。
+  - RC-02：所有控制动作的 `reason` 都写入 `control.requests[...]["reason"]` 并参与命令幂等
+    payload；同一 command_id 携带不同 reason 为冲突，不再静默丢弃。契约文档同步为五类动作。
+  - RC-03：`GET /v1/commands/{command_id}` 包 `try/except _handle(...)`，与列表一致返回 503。
+  - 前端确认框新增账户、执行可达性（来自 `/health/trading`）和“提交只代表 Control 受理，
+    是否生效以风险/订单/对账事实为准”，不把受理当执行效果。
+  - RC-04：新增 `workspace-inventory.json`，覆盖当前工作区 33 项改动：18 个候选源、8 个 base
+    之后的分支工作流提交文件、5 个并行预览换版任务文件、2 个生成/运维文件；无未分类项。
+    源清单 `excluded` 显式列出并行任务与生成物并附原因。
+  - RC-05：源/证据清单的 `algorithm` 改为“按清单列出顺序（ASCII 序数排序，Python sorted()）”，
+    并新增 `verify_manifests.py` 复算；Ruff 证据拆分为 candidate 与 repo 两份日志。
+- 验证（修复后）：
+  - 测试员独立后端反例套件 24/24 通过；测试员前端契约用例 8/8 通过；存储故障探针
+    详情/列表均 503。
+  - 后端定向 5 套件 exit 0；P0 99 项 exit 0；`verify_test_manifest.py` ok，249 文件；
+    候选 4 个 Python 文件 Ruff check/format exit 0。
+  - 前端 typecheck exit 0；lint 0 errors/7 existing warnings；coverage 35 files/279 tests；
+    build exit 0。
+  - 仓库级 Ruff（范围限定，不计入候选通过）：`ruff check --select I trader/` 仍因既有
+    `trader/tests/test_venue_order_adoption.py:3 I001` exit 1；`ruff format --check trader/ scripts/`
+    有 14 个文件待重排（12 个既有脚本 + 2 个并行预览任务文件），候选 18 文件均不在其中。
+  - 无新增持久化行为，隔离 PG N/A；真实浏览器、服务器预览、Demo/Live 与真实账户操作未执行。
+
+## 2026-12-09 风险—命令闭环独立测试 round 2 残留修复
+
+- 独立测试员 round 2 总体 PASS（RISK-01..10 候选范围内），新增 2 个 Low：
+  RC-06 children 只校验 ID 形状、未校验受理时捕获集；RC-07 证据口径（覆盖率 278/279、
+  代跑日志缺退出码、旧 manifest-check 日志未在证据清单）。
+- 修复：
+  - RC-06：children 与 parent_command_id 追加 `cl_ord_id ∈ control.requests[parent]["active_orders"]`
+    捕获集校验；受理后新单或单独 cancel 复制 `{parent}:{cl_ord_id}` 形状不再被当成子命令。
+    契约文档同步该规则。
+  - RC-07：新增 `EVIDENCE_INDEX.md`，明确最终/修复前日志口径；最终覆盖率为 35 files/279 tests
+    （修复前基线 278）；重跑代跑独立套件并追加 `EXIT_CODE=0`；旧 manifest-check 日志标注为
+    已废弃、不入证据清单，统一使用 `verify_manifests.py`。
+- 验证（最终字节）：
+  - 测试员残留用例 `test_round2_residual.py` 2/2 通过；其 24 项独立套件 24/24 通过。
+  - 后端定向 5 套件 178 项 exit 0；P0 99 项 exit 0；verify_test_manifest ok，249 文件；
+    候选 4 个 Python 文件 Ruff check/format exit 0。
+  - 前端 typecheck exit 0；lint 0 errors/7 existing warnings；coverage 35 files/279 tests；
+    build exit 0。
+  - 仓库级 Ruff 仍为既有/并行任务问题：check 仅 `trader/tests/test_venue_order_adoption.py:3 I001`；
+    format 14 个既有脚本或并行预览任务文件待重排，候选 18 文件不在其中。
+  - 无新增持久化行为，隔离 PG N/A；真实浏览器、服务器预览、Demo/Live 与真实账户操作未执行。
+
+## 2026-12-09 风险—命令闭环 fresh reviewer round 1 修复（round 3）
+
+- fresh reviewer round 1 总体 FAIL：RV-01（high，阻断）带 `reason` 的控制命令在
+  Control/Execution 分离拓扑下，Execution `resume_queued` 未重建 reason/code/evidence，
+  幂等哈希冲突，命令永久 `QUEUED` 且中断 drain；RV-02..RV-08 为 low/info。
+- 修复：
+  - RV-01：`resume_queued` 从持久 `control.requests[command_id].reason` 重建控制命令幂等身份；
+    新增 service 级与 HTTP 级 split 拓扑用例（BLOCK→RESUME、带 reason 的 CANCEL_ALL、
+    drain 继续处理后续命令）。契约与架构文档同步。
+  - RV-02：父 `command_id` 含 `:` 时按完整 `:{cl_ord_id}` 后缀精确匹配，父/子关联保持对称。
+  - RV-03：证据清单纳入测试员冻结测试源、`COUNTEREXAMPLE_MATRIX.md` 与 round2b/round2c
+    原始日志；逐轮报告类文件按 SHA 单独追溯。
+  - RV-04：前端契约用例从冻结文件复制执行，日志记录冻结源 SHA、执行副本 SHA、
+    `BYTES_IDENTICAL=yes` 与退出码，执行后删除副本。
+  - RV-05：`workspace-inventory.json` 将 `git_status` 拆为 `diff_vs_base_status` 与
+    `working_tree_status`，summary 分列 26 个工作树条目、8 个 base 后提交、1 个两者兼有。
+    并发出现的 `docs/FOUNDATION_AGENT_WORKFLOW.md` 工作流权限说明未提交修改已单独披露，
+    不属于本阶段候选。
+  - RV-06：措辞改为“无新增表/迁移；reason 复用既有 `control.requests` JSON 字段，
+    旧快照缺键投影为 `null`”；隔离 PG 仍 N/A。
+  - RV-07：RESOLVE 增加确认框（账户、执行可达性、证据原样持久化/展示警告），确认前不提交。
+  - RV-08：页头按钮改名为“刷新风险事实”，与实际刷新范围一致。
+- 验证（最终字节）：
+  - 后端 5 文件门禁 90 项 exit 0（上一轮同一套件 86 + 4 个 RV 用例）；P0 99 项 exit 0；
+    `verify_test_manifest.py` ok，249 文件；候选 4 个 Python 文件 Ruff check/format exit 0。
+  - 前端 typecheck exit 0；lint 0 errors/7 existing warnings；coverage 35 files/279 tests；
+    build exit 0；冻结契约用例 16/16 通过（冻结字节与执行副本 SHA 相同）。
+  - G7 `assert_guard.py` ok=true，0 删除、71 新增、0 findings。
+  - 仓库级 Ruff：check 仅既有 `trader/tests/test_venue_order_adoption.py:3 I001`；
+    format 14 个既有脚本或并行预览任务文件待重排，候选 18 文件不在其中。
+  - 最终源摘要 `0383f595…9115`（18 文件）；证据摘要 `5cfa442b…0010`（32 文件）；
+    `verify_manifests.py` ok=true。
+  - 无新增表/迁移，隔离 PG N/A；真实浏览器、服务器预览、Demo/Live 与真实账户操作未执行。
