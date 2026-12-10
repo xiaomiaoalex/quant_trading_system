@@ -102,6 +102,7 @@ def _run_browser_checks(
         try:
             page.goto(paths["deep_link"], wait_until="domcontentloaded", timeout=30_000)
             page.get_by_label("Password").wait_for(timeout=30_000)
+            page.get_by_role("button", name="Sign in").wait_for(timeout=30_000)
             body = page.locator("body").inner_text()
             outcomes["unauthenticated_deep_link_rejected"]["ok"] = (
                 "Password" in body and "Sign in" in body
