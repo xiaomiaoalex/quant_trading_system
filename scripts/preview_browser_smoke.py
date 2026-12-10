@@ -194,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
     if not available:
         report["problems"].append(reason)
 
-    if not report["problems"]:
+    if not report["problems"] and origin is not None:
         try:
             password = _read_password(args.password_file)
         except (OSError, ValueError) as exc:

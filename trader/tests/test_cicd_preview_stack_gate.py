@@ -95,6 +95,32 @@ def test_clean_render_produces_a_redacted_summary():
     assert values["QTS_PREVIEW_PASSWORD_HASH"] not in json.dumps(summary)
 
 
+def test_alert_sink_carries_the_same_preview_identity_as_application_services():
+    values = _values()
+    rendered = {
+        "services": {
+            "control": {
+                "image": values["QTS_PREVIEW_RUNTIME_IMAGE"],
+                "labels": {
+                    "com.qts.preview.runtime_image_id": values["QTS_PREVIEW_RUNTIME_IMAGE_ID"],
+                    "com.qts.preview.commit": values["QTS_PREVIEW_COMMIT"],
+                },
+            },
+            "alert-sink": {
+                "image": values["QTS_PREVIEW_RUNTIME_IMAGE"],
+                "labels": {
+                    "com.qts.preview.runtime_image_id": values["QTS_PREVIEW_RUNTIME_IMAGE_ID"],
+                    "com.qts.preview.commit": values["QTS_PREVIEW_COMMIT"],
+                },
+            },
+        },
+        "secrets": {},
+    }
+    problems, summary = gate.evaluate_rendered(rendered, values, {})
+    assert problems == []
+    assert summary["image_bindings_match"] is True
+
+
 def test_skip_docker_never_claims_a_rendered_or_started_stack(tmp_path, monkeypatch):
     for key, value in _values().items():
         monkeypatch.setenv(key, value)

@@ -119,6 +119,11 @@ def _run(
     timeout: float,
     record: dict[str, Any],
 ) -> None:
+    def text_output(value: bytes | str | None) -> str:
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace")
+        return value or ""
+
     started = time.monotonic()
     entry: dict[str, Any] = {"argv": argv, "cwd": str(cwd.relative_to(ROOT))}
     record["checks"].append(entry)
@@ -146,8 +151,8 @@ def _run(
             {
                 "exit_code": 124,
                 "timed_out": True,
-                "stdout": exc.stdout or "",
-                "stderr": (exc.stderr or "") + f"\nCI_CHECK_TIMEOUT: {timeout}s",
+                "stdout": text_output(exc.stdout),
+                "stderr": text_output(exc.stderr) + f"\nCI_CHECK_TIMEOUT: {timeout}s",
             }
         )
     except OSError as exc:

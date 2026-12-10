@@ -31,7 +31,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 REQUIRED_VALUES = (
     "QTS_PREVIEW_ID",
@@ -201,6 +201,37 @@ def check_images(values: dict[str, str]) -> list[str]:
     return problems
 
 
+def load_preview_containers() -> dict[str, dict[str, str]]:
+    """Return Compose-labelled containers as seen by the host Docker daemon.
+
+    Kept as a separate function so unit tests can substitute a captured
+    snapshot without touching Docker.
+    """
+    from scripts.preview_supersede import collect_containers
+
+    return collect_containers()
+
+
+def check_supersede(values: dict[str, str], *, check_docker: bool) -> list[str]:
+    """Fail when another preview project is still running on this host.
+
+    A new preview must supersede the old one, not coexist with it (2026-12-06
+    incident: qts-branch-preview and qts-preview-b638de2 ran in parallel).
+    """
+    if not check_docker:
+        return []
+    from scripts.preview_supersede import evaluate_preview_supersede
+
+    target = values.get("QTS_PREVIEW_COMPOSE_PROJECT", "").strip()
+    if not target:
+        return ["QTS_PREVIEW_COMPOSE_PROJECT: missing; cannot check preview exclusivity"]
+    try:
+        containers = load_preview_containers()
+    except Exception as exc:
+        return [f"PREVIEW_SUPERSEDE_COLLECT_FAILED:{type(exc).__name__}"]
+    return evaluate_preview_supersede(containers=containers, target_project=target)
+
+
 def check_compose(
     values: dict[str, str], compose_file: Path
 ) -> tuple[list[str], dict[str, object]]:
@@ -260,6 +291,8 @@ def check_compose(
         return ["compose config rendered no services"], summary
     summary["rendered"] = True
     summary["services"] = sorted(services)
+    published_ports = cast(list[dict[str, str]], summary["published_ports"])
+    build_paths = cast(list[str], summary["build_paths"])
 
     allowed = {
         "postgres",
@@ -280,15 +313,13 @@ def check_compose(
             problems.append(f"compose service {name}: invalid record")
             continue
         if service.get("build") not in (None, {}):
-            summary["build_paths"].append(name)
+            build_paths.append(name)
             problems.append(f"compose service {name}: residual build path must not be present")
         published = service.get("ports") or []
         for port in published:
             target = port.get("published", "") if isinstance(port, dict) else str(port)
             host_ip = port.get("host_ip", "") if isinstance(port, dict) else ""
-            summary["published_ports"].append(
-                {"service": name, "host_ip": host_ip, "published": str(target)}
-            )
+            published_ports.append({"service": name, "host_ip": host_ip, "published": str(target)})
             if host_ip not in ("127.0.0.1", "::1", "localhost", ""):
                 problems.append(f"compose service {name}: port published outside loopback")
 
@@ -343,6 +374,11 @@ def main() -> None:
         type=Path,
         help="validate the rendered Compose preview overlay before any up/build",
     )
+    parser.add_argument(
+        "--check-supersede",
+        action="store_true",
+        help="fail while any other preview Compose project is still running on this host",
+    )
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()
 
@@ -360,11 +396,14 @@ def main() -> None:
         if args.compose_file:
             compose_problems, compose_summary = check_compose(values, args.compose_file)
             problems.extend(compose_problems)
+        if args.check_supersede:
+            problems.extend(check_supersede(values, check_docker=True))
 
     report = {
         "env_file": str(args.env_file),
         "checked_images": bool(args.check_images),
         "checked_compose_file": str(args.compose_file) if args.compose_file else None,
+        "checked_supersede": bool(args.check_supersede),
         "compose_summary": compose_summary,
         "problems": problems,
         "ok": not problems,

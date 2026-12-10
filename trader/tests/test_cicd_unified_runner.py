@@ -8,6 +8,7 @@ control exit codes; the real checker semantics stay in the existing scripts.
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -90,6 +91,24 @@ def test_timeout_is_recorded_with_exit_code_124(monkeypatch):
     check = record["checks"][0]
     assert check["exit_code"] == 124
     assert check["timed_out"] is True
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr"),
+    [("partial", None), (None, "partial"), (None, None), (b"bytes", b"output")],
+)
+def test_timeout_preserves_text_or_empty_output(monkeypatch, stdout, stderr):
+    def raise_timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(["fake"], 0.1, output=stdout, stderr=stderr)
+
+    monkeypatch.setattr(run_ci_checks.subprocess, "run", raise_timeout)
+    record: dict[str, object] = {"checks": []}
+    run_ci_checks._run(["fake"], env={}, cwd=ROOT, timeout=0.1, record=record)
+    check = record["checks"][0]
+    expected_stdout = "bytes" if isinstance(stdout, bytes) else stdout or ""
+    expected_stderr = "output" if isinstance(stderr, bytes) else stderr or ""
+    assert check["stdout"] == expected_stdout
+    assert check["stderr"] == expected_stderr + "\nCI_CHECK_TIMEOUT: 0.1s"
 
 
 def test_unsupported_platform_is_not_a_success(monkeypatch):

@@ -5,6 +5,7 @@ from decimal import Decimal
 import pytest
 
 from trader.tests.test_trading_service import fund_book
+from trader.trading import books as book_ledger
 from trader.trading.models import (
     Execution,
     NotReady,
@@ -13,7 +14,6 @@ from trader.trading.models import (
     ReconcileSnapshot,
     VenueOrder,
 )
-from trader.trading import books as book_ledger
 from trader.trading.risk import available_balance
 from trader.trading.service import TradingService
 from trader.trading.store import MemoryTradingStore

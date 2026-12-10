@@ -204,7 +204,7 @@ class BinanceSpotDemoBroker(BrokerPort):
         self._account_cache: Optional[Dict[str, Any]] = None
         self._time_offset_ms: int = 0
         self._time_offset_synced: bool = False
-        self._time_sync_lock = asyncio.Lock()
+        self._time_sync_task: Optional[asyncio.Task[int]] = None
         # 额外安全余量，避免“ahead of server time”边界误差
         self._timestamp_safety_margin_ms: int = 150
         self._proxy_failover = get_proxy_failover_controller()
@@ -317,13 +317,18 @@ class BinanceSpotDemoBroker(BrokerPort):
             return
         await self._refresh_time_offset()
 
+    async def _fetch_time_offset(self) -> int:
+        server_time_ms = await self.get_server_time()
+        local_time_ms = int(time.time() * 1000)
+        self._time_offset_ms = server_time_ms - local_time_ms
+        self._time_offset_synced = True
+        return self._time_offset_ms
+
     async def _refresh_time_offset(self) -> int:
-        async with self._time_sync_lock:
-            server_time_ms = await self.get_server_time()
-            local_time_ms = int(time.time() * 1000)
-            self._time_offset_ms = server_time_ms - local_time_ms
-            self._time_offset_synced = True
-            return self._time_offset_ms
+        if self._time_sync_task is None or self._time_sync_task.done():
+            time_sync_task = asyncio.create_task(self._fetch_time_offset())
+            self._time_sync_task = time_sync_task
+        return await asyncio.shield(self._time_sync_task)
 
     async def _ensure_session(self) -> None:
         if self._session is not None:

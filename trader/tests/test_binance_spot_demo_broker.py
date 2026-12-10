@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
 
@@ -67,6 +68,67 @@ async def test_refresh_time_offset_uses_server_time(monkeypatch: pytest.MonkeyPa
     assert offset == 1_000
     assert broker._time_offset_ms == 1_000
     assert broker._time_offset_synced is True
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiter_does_not_block_later_time_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = _build_broker()
+    server_time_started = asyncio.Event()
+    release_server_time = asyncio.Event()
+    requests = 0
+
+    async def _fake_server_time() -> int:
+        nonlocal requests
+        requests += 1
+        server_time_started.set()
+        await release_server_time.wait()
+        return 100_000
+
+    monkeypatch.setattr(broker, "get_server_time", _fake_server_time)
+    monkeypatch.setattr(
+        "trader.adapters.broker.binance_spot_demo_broker.time.time",
+        lambda: 99.0,
+    )
+    first = asyncio.create_task(broker._refresh_time_offset())
+    await server_time_started.wait()
+    second = asyncio.create_task(broker._refresh_time_offset())
+    await asyncio.sleep(0)
+    second.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await second
+    assert requests == 1
+    release_server_time.set()
+
+    assert await asyncio.wait_for(first, timeout=1) == 1_000
+    broker._time_offset_synced = False
+    assert await asyncio.wait_for(broker._refresh_time_offset(), timeout=1) == 1_000
+    assert broker._time_offset_synced is True
+
+
+@pytest.mark.asyncio
+async def test_failed_time_sync_can_be_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    broker = _build_broker()
+    attempts = 0
+
+    async def _fake_server_time() -> int:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("temporary failure")
+        return 100_000
+
+    monkeypatch.setattr(broker, "get_server_time", _fake_server_time)
+    monkeypatch.setattr(
+        "trader.adapters.broker.binance_spot_demo_broker.time.time",
+        lambda: 99.0,
+    )
+    with pytest.raises(RuntimeError, match="temporary failure"):
+        await broker._refresh_time_offset()
+
+    assert await broker._refresh_time_offset() == 1_000
+    assert attempts == 2
 
 
 @pytest.mark.asyncio

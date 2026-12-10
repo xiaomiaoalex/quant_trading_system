@@ -42,14 +42,11 @@ COPY --from=pgclient /usr/lib/x86_64-linux-gnu/libkeyutils.so.1 /usr/lib/x86_64-
 ENV PATH="/usr/lib/postgresql/16/bin:${PATH}"
 
 # The pinned python:3.12-slim snapshot is dated 2026-11-04 and therefore
-# predates the Debian trixie-security zlib1g update (1:1.3.dfsg+really1.3.1-1+deb13u1)
-# that fixes CVE-2026-85091 (heap overflow in gz_vacate) and CVE-2026-76844.
-# The Trivy release gate fails on those HIGH findings, so upgrade exactly this
-# one package from trixie-security; every other OS package stays at the
-# pinned base-image version.  The image is still scanned after the build, so a
-# future drift in this repository is caught by the gate rather than ignored.
+# predates current Debian trixie-security updates for runtime libraries. Apply
+# all security fixes available in the configured repositories. The image is
+# still scanned after the build, so new findings are caught rather than ignored.
 RUN apt-get update \
-    && apt-get install --only-upgrade -y --no-install-recommends zlib1g \
+    && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

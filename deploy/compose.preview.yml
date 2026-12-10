@@ -105,6 +105,10 @@ services:
     build: !reset null
 
   alert-sink:
+    labels:
+      com.qts.preview.id: ${QTS_PREVIEW_ID:?QTS_PREVIEW_ID is required}
+      com.qts.preview.commit: ${QTS_PREVIEW_COMMIT:?QTS_PREVIEW_COMMIT is required}
+      com.qts.preview.runtime_image_id: ${QTS_PREVIEW_RUNTIME_IMAGE_ID:?QTS_PREVIEW_RUNTIME_IMAGE_ID is required}
     ports: !override
       - "127.0.0.1:${QTS_PREVIEW_ALERT_PORT:-18085}:8085"
 
