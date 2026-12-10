@@ -1,10 +1,20 @@
 import { useConsoleFoundation } from '@/hooks/useConsoleFoundation'
-import { HealthReasonsPanel, RuntimeFactsPanel } from '@/components/console'
+import { HealthReasonsPanel, OpsDetailsPanel, RuntimeFactsPanel } from '@/components/console'
 import { PageHeader } from '@/components/layout'
 import { ErrorState, LoadingState } from '@/components/ui'
 
 export function ConsoleOverview() {
-  const { facts, health, isLoading, isRefreshing, factsError, healthError, refetch } = useConsoleFoundation()
+  const {
+    facts,
+    health,
+    isLoading,
+    isRefreshing,
+    factsError,
+    healthError,
+    factsUpdatedAt,
+    healthUpdatedAt,
+    refetch,
+  } = useConsoleFoundation()
 
   return (
     <div className="min-h-screen bg-gray-900">
@@ -28,6 +38,14 @@ export function ConsoleOverview() {
           </div>
         )}
         <HealthReasonsPanel health={health} error={healthError} />
+        <OpsDetailsPanel
+          health={health}
+          facts={facts}
+          healthError={healthError}
+          factsError={factsError}
+          healthUpdatedAt={healthUpdatedAt ?? null}
+          factsUpdatedAt={factsUpdatedAt ?? null}
+        />
         <RuntimeFactsPanel facts={facts} requestActive={isRefreshing} refreshFailed={Boolean(factsError)} />
       </div>
     </div>

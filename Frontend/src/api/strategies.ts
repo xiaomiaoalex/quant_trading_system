@@ -1,22 +1,20 @@
 // Target path: Frontend/src/api/strategies.ts
+//
+// 第四阶段：旧 StrategyRunner 生命周期写客户端（load/unload/start/stop/
+// pause/resume/force-resume/params 更新/code 创建与调试）对应 410 或未挂载
+// 端点，已随无调用者的 UI 一并退役删除。本文件只保留真实挂载的只读观察。
 
 import { APIClient } from './client'
 import type {
   AutoPausedListResponse,
-  LoadStrategyPayload,
   NAVPoint,
   RegisteredStrategy,
   StrategyRuntimeInfo,
   StrategyParams,
   StrategyEventEnvelope,
-  StrategyCodeVersion,
   StrategyCodeView,
-  StrategyCodeCreateRequest,
-  StrategyCodeDebugRequest,
-  StrategyCodeDebugResponse,
   TradingPairsResponse,
 } from '@/types'
-import type { SafetyGateStatus } from '@/types'
 
 export class StrategiesAPI extends APIClient {
   async getRegistry(): Promise<RegisteredStrategy[]> {
@@ -35,71 +33,8 @@ export class StrategiesAPI extends APIClient {
     return this.get<StrategyParams>(`/v1/strategies/${strategyId}/params`)
   }
 
-  async updateParams(
-    strategyId: string,
-    params: StrategyParams,
-  ): Promise<{ success: boolean; error?: string }> {
-    return this.put<{ success: boolean; error?: string }>(
-      `/v1/strategies/${strategyId}/params`,
-      { config: params },
-    )
-  }
-
-  async createStrategyCode(
-    request: StrategyCodeCreateRequest,
-  ): Promise<StrategyCodeVersion> {
-    return this.post<StrategyCodeVersion>('/v1/strategies/code', request)
-  }
-
-  async getLatestStrategyCode(strategyId: string): Promise<StrategyCodeVersion> {
-    return this.get<StrategyCodeVersion>(`/v1/strategies/${strategyId}/code/latest`)
-  }
-
   async getStrategyCodeView(strategyId: string): Promise<StrategyCodeView> {
     return this.get<StrategyCodeView>(`/v1/strategies/${strategyId}/code/view`)
-  }
-
-  async getStrategyCodeVersion(
-    strategyId: string,
-    codeVersion: number,
-  ): Promise<StrategyCodeVersion> {
-    return this.get<StrategyCodeVersion>(`/v1/strategies/${strategyId}/code/${codeVersion}`)
-  }
-
-  async debugStrategyCode(
-    request: StrategyCodeDebugRequest,
-  ): Promise<StrategyCodeDebugResponse> {
-    return this.post<StrategyCodeDebugResponse>('/v1/strategies/code/debug', request)
-  }
-
-  async loadStrategy(
-    strategyId: string,
-    payload: LoadStrategyPayload,
-  ): Promise<StrategyRuntimeInfo> {
-    return this.post<StrategyRuntimeInfo>(`/v1/strategies/${strategyId}/load`, payload)
-  }
-
-  async unloadStrategy(deploymentId: string): Promise<StrategyRuntimeInfo> {
-    return this.post<StrategyRuntimeInfo>(`/v1/deployments/${deploymentId}/unload`)
-  }
-
-  async startStrategy(
-    deploymentId: string,
-    _legacySymbol?: string,
-  ): Promise<StrategyRuntimeInfo> {
-    return this.post<StrategyRuntimeInfo>(`/v1/deployments/${deploymentId}/start`)
-  }
-
-  async stopStrategy(deploymentId: string): Promise<StrategyRuntimeInfo> {
-    return this.post<StrategyRuntimeInfo>(`/v1/deployments/${deploymentId}/stop`)
-  }
-
-  async pauseStrategy(deploymentId: string): Promise<StrategyRuntimeInfo> {
-    return this.post<StrategyRuntimeInfo>(`/v1/deployments/${deploymentId}/pause`)
-  }
-
-  async resumeStrategy(deploymentId: string): Promise<StrategyRuntimeInfo> {
-    return this.post<StrategyRuntimeInfo>(`/v1/deployments/${deploymentId}/resume`)
   }
 
   async getStrategyEvents(
@@ -158,34 +93,9 @@ export class StrategiesAPI extends APIClient {
     })
   }
 
-  async getSafetyGateStatus(): Promise<SafetyGateStatus> {
-    return this.get<SafetyGateStatus>('/v1/safety-gate/status')
-  }
-
-  async setSafetyGateEnabled(
-    enabled: boolean,
-    confirmed = false,
-  ): Promise<SafetyGateStatus> {
-    return this.post<SafetyGateStatus>('/v1/safety-gate/enable', {
-      enabled,
-      confirmed,
-    })
-  }
-
-  // E4: Auto-pause endpoints
+  // E4: Auto-pause read endpoint
   async listAutoPausedStrategies(): Promise<AutoPausedListResponse> {
     return this.get<AutoPausedListResponse>('/v1/strategies/auto-paused')
-  }
-
-  async forceResumeStrategy(
-    deploymentId: string,
-    requestedBy = 'manual_console',
-  ): Promise<{ deployment_id: string; status: string; requested_by: string }> {
-    return this.post(
-      `/v1/strategies/${deploymentId}/force-resume`,
-      undefined,
-      { params: { requested_by: requestedBy } },
-    )
   }
 }
 

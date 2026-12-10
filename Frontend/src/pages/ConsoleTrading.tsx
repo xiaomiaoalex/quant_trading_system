@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
+import { Link } from 'react-router-dom'
 import { apiGetValidated } from '@/api/client'
 import { AccountRiskViewSchema } from '@/contracts/consoleFoundation'
 import { reconcileAPI } from '@/api/reconcile'
@@ -33,6 +34,26 @@ export function ConsoleTrading() {
     <div className="min-h-screen bg-gray-900">
       <PageHeader title="交易与资产" />
       <div className="space-y-6 p-6">
+        <nav aria-label="交易详情入口" className="flex flex-wrap gap-2 text-sm">
+          <Link
+            to="/orders"
+            className="rounded border border-gray-700 bg-gray-800/40 px-3 py-2 text-gray-200 hover:bg-gray-700/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+          >
+            订单与撤单详情
+          </Link>
+          <Link
+            to="/reconcile"
+            className="rounded border border-gray-700 bg-gray-800/40 px-3 py-2 text-gray-200 hover:bg-gray-700/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+          >
+            对账报告与差异
+          </Link>
+          <Link
+            to="/risk"
+            className="rounded border border-gray-700 bg-gray-800/40 px-3 py-2 text-gray-200 hover:bg-gray-700/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+          >
+            交易命令事实（风险控制页）
+          </Link>
+        </nav>
         {!facts && factsError ? <ErrorState title="运行上下文不可用" message={factsError} onRetry={() => void refetch()} /> : null}
         {facts && factsError ? (
           <div role="alert" className="rounded border border-red-800 bg-red-950/30 px-3 py-2 text-sm text-red-300">

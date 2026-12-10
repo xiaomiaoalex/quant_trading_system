@@ -255,3 +255,19 @@ Control 准入配置单独标识，差异明确展示。实例切换、租约变
 租约串行化、对账与 fail-closed 不变量。
 回退采用已验证的源码/制品流程，不回退订单或账本事实，不自动执行数据迁移或远端重启。
 专业产品/框架的公开资料仅用于职责与操作语义参考，不能代替本仓库实际契约和验收。
+
+## 6. 当前阶段交付状态（2026-12-10，第四阶段“迁移与收尾”）
+
+本阶段只完成本地实现与验证，不代表服务器预览、Demo/Live 或真实账户验收。
+
+- 六域入口保持 `/overview`、`/strategies`、`/trading`、`/data`、`/research`、`/risk`；
+  旧 URL 的保留/转向/退役规则见 [前端路由迁移表](../Frontend/frontend_docs/ROUTE_MIGRATION.md)。
+- 旧策略生命周期写客户端（load/start/stop/pause/resume/unload/force-resume）、
+  replay、未挂载的 backtests/candidates/autopilot 与 allocation 写入已从可达 UI 清理；
+  删除依据为 410/未挂载端点与调用搜索，不保留“点击必然失败”的入口。
+- 运维详情补齐：总览展示 Control 发布身份、健康/阻断原因、Execution owner/lease/观察年龄与
+  新鲜度门禁；交易页关联订单、对账与命令事实入口；风险页关联加密风险运维详情。
+- 数据域支持 `dataset_id`/`job_id` 深链，研究域支持 `dataset_id`/`run_id` 深链；
+  未知路径落到六域可恢复页，认证门仍在 App 外层生效。
+- 本地源码验收、浏览器验收、服务器预览、Demo 执行分列记录于本阶段 artifacts；
+  服务器/Demo/Live/真实账户未执行，不能据此宣称部署验收通过。

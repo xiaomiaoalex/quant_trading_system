@@ -78,9 +78,11 @@ function datasetStatusLabel(status: string): string {
 
 interface HistoryDataPanelProps {
   onUseForBacktest?: (datasetId: string) => void
+  /** 深链接定位的 job_id；不在最近任务中时明确说明，不静默忽略。 */
+  selectedJobId?: string | null
 }
 
-export function HistoryDataPanel({ onUseForBacktest }: HistoryDataPanelProps) {
+export function HistoryDataPanel({ onUseForBacktest, selectedJobId = null }: HistoryDataPanelProps) {
   const [symbols, setSymbols] = useState<string[]>(SUPPORTED_SYMBOLS)
   const [month, setMonth] = useState(DEFAULT_MONTH)
   const [formError, setFormError] = useState<string | null>(null)
@@ -245,6 +247,24 @@ export function HistoryDataPanel({ onUseForBacktest }: HistoryDataPanelProps) {
           <h2 className="text-sm font-semibold text-white">导入任务</h2>
           {jobsQuery.isFetching && <span className="text-xs text-accent-3">刷新中...</span>}
         </div>
+        {selectedJobId && (
+          <div className="border-b border-gray-700 px-4 py-2 text-xs">
+            {jobs.some(job => job.job_id === selectedJobId) ? (
+              <span className="text-cyan-300">
+                已定位深链接任务 <span className="font-mono">{selectedJobId}</span>
+              </span>
+            ) : jobsQuery.isLoading || jobsQuery.isError ? (
+              <span className="text-gray-400">
+                深链接任务 <span className="font-mono">{selectedJobId}</span> 尚未确认是否在最近任务中
+              </span>
+            ) : (
+              <span className="text-amber-300">
+                深链接任务 <span className="font-mono">{selectedJobId}</span>{' '}
+                不在最近 {HISTORY_JOB_LIMIT} 条任务中；更早记录需按条件查询。
+              </span>
+            )}
+          </div>
+        )}
         {jobsQuery.isLoading ? (
           <div className="p-4">
             <LoadingState message="Loading history jobs..." />
@@ -282,7 +302,13 @@ export function HistoryDataPanel({ onUseForBacktest }: HistoryDataPanelProps) {
                     textClass: 'text-gray-300',
                   }
                   return (
-                    <tr key={job.job_id} className="table-row-hover">
+                    <tr
+                      key={job.job_id}
+                      className={clsx(
+                        'table-row-hover',
+                        selectedJobId === job.job_id && 'bg-cyan-950/20',
+                      )}
+                    >
                       <td className="px-4 py-3 text-sm text-gray-300">{job.symbol}</td>
                       <td className="px-4 py-3 text-sm text-gray-300">{job.month}</td>
                       <td className="px-4 py-3">

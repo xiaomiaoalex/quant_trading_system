@@ -6,20 +6,17 @@ import { authAPI } from '@/api'
 import { clsx } from 'clsx'
 
 const pageTitles: Record<string, string> = {
-  '/monitor': 'System Monitor',
-  '/data': 'Data Management',
-  '/research': 'Research',
-  '/strategies': 'Strategy Management',
-  '/reconcile': 'Reconciliation',
-  '/orders': 'Orders',
-  '/chat': 'AI Strategy Chat',
-  '/backtests': 'Backtests',
-  '/portfolio-allocation': 'Portfolio Allocation',
-  '/portfolio-autopilot': 'Portfolio Autopilot',
-  '/crypto-risk': 'Crypto Risk',
-  '/reports': 'Reports',
-  '/audit': 'Audit Log',
-  '/replay': 'Event Replay',
+  '/overview': '运行总览',
+  '/strategies': '策略',
+  '/trading': '交易与资产',
+  '/data': '数据管理',
+  '/research': '研究与回测',
+  '/risk': '风险控制',
+  '/orders': '订单与撤单详情',
+  '/reconcile': '对账详情',
+  '/crypto-risk': '加密风险运维详情',
+  '/chat': 'AI 策略建议（非交易审计）',
+  '/audit': 'AI 建议审计（非交易审计）',
 }
 
 interface TopbarProps {

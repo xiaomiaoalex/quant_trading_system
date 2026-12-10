@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { apiGetValidated } from '@/api/client'
 import { AccountRiskViewSchema } from '@/contracts/consoleFoundation'
 import { PageHeader } from '@/components/layout'
@@ -55,6 +55,20 @@ export function ConsoleRisk() {
         </button>
       </PageHeader>
       <div className="space-y-6 p-6">
+        <nav aria-label="风险详情入口" className="flex flex-wrap gap-2 text-sm">
+          <Link
+            to="/crypto-risk"
+            className="rounded border border-gray-700 bg-gray-800/40 px-3 py-2 text-gray-200 hover:bg-gray-700/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+          >
+            加密风险预算与审计详情
+          </Link>
+          <Link
+            to="/trading"
+            className="rounded border border-gray-700 bg-gray-800/40 px-3 py-2 text-gray-200 hover:bg-gray-700/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+          >
+            资产与对账事实
+          </Link>
+        </nav>
         {!facts && factsError ? <ErrorState title="运行上下文不可用" message={factsError} onRetry={() => void refetch()} /> : null}
         {risk.isLoading ? <LoadingState message="正在读取阻断原因与有效风险身份…" /> : null}
         {risk.isError ? <ErrorState title="风险状态读取失败" message={risk.error instanceof Error ? risk.error.message : '请求失败'} /> : null}

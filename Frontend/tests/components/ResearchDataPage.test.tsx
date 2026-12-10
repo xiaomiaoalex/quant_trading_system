@@ -98,7 +98,7 @@ describe('ResearchData page', () => {
 
     const backtestLink = screen.getByRole('link', { name: /用该版本回测/ })
     expect(backtestLink.getAttribute('href')).toBe(
-      '/research/backtests?dataset_id=ds_catalog&run_id=bt_deep',
+      '/research?dataset_id=ds_catalog&run_id=bt_deep',
     )
   })
 

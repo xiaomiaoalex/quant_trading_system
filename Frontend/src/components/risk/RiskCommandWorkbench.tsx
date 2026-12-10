@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { formatAPIError, isAPIError } from '@/api/client'
 import type { BalanceDifference } from '@/types'
@@ -144,10 +145,12 @@ function ChildRows({ children }: { children: CommandChild[] }) {
 
 function CommandDetail({
   command,
+  accountId,
   staleMessage,
   onRefresh,
 }: {
   command: TradingCommand
+  accountId: string | null
   staleMessage: string | null
   onRefresh: () => void
 }) {
@@ -186,7 +189,21 @@ function CommandDetail({
           <div>动作：{command.action}</div>
           <div>命令类型：{command.kind}</div>
           <div>会话 actor：{command.actor || '未知'}</div>
-          <div>订单：{command.cl_ord_id || '无关联订单'}</div>
+          <div>
+            订单：
+            {command.cl_ord_id ? (
+              <Link
+                to={`/orders?cl_ord_id=${encodeURIComponent(command.cl_ord_id)}${
+                  accountId ? `&account_id=${encodeURIComponent(accountId)}` : ''
+                }`}
+                className="font-mono text-cyan-300 hover:underline"
+              >
+                {command.cl_ord_id}
+              </Link>
+            ) : (
+              '无关联订单'
+            )}
+          </div>
           <div>订单状态：{command.order_status || '未知'}</div>
           <div>原因：{command.reason || '未持久化原因'}</div>
           <div>创建时间：{formatTimestamp(command.created_at_ms)}</div>
@@ -709,6 +726,7 @@ export function RiskCommandWorkbench({
           ) : detail.data ? (
             <CommandDetail
               command={detail.data}
+              accountId={accountId}
               staleMessage={detailStale}
               onRefresh={() => void detail.refetch()}
             />

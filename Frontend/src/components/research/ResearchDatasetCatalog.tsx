@@ -132,7 +132,7 @@ export function ResearchDatasetCatalog({
                         )}
                         {dataset.official_eligible && (
                           <Link
-                            to={`/research/backtests?dataset_id=${encodeURIComponent(dataset.dataset_id)}${runId ? `&run_id=${encodeURIComponent(runId)}` : ''}`}
+                            to={`/research?dataset_id=${encodeURIComponent(dataset.dataset_id)}${runId ? `&run_id=${encodeURIComponent(runId)}` : ''}`}
                             className="rounded bg-cyan-900/40 px-2 py-1 text-cyan-200 hover:bg-cyan-900/60"
                           >
                             用该版本回测

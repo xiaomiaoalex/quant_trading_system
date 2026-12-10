@@ -1901,3 +1901,38 @@
   - 最终源摘要 `0383f595…9115`（18 文件）；证据摘要 `5cfa442b…0010`（32 文件）；
     `verify_manifests.py` ok=true。
   - 无新增表/迁移，隔离 PG N/A；真实浏览器、服务器预览、Demo/Live 与真实账户操作未执行。
+
+## 2026-12-10 第四阶段：迁移与收尾（本地实现与验证）
+
+- 路由迁移：新增 `Frontend/src/routes/`（规则表、LegacyRedirect、NotFoundPage、barrel）。
+  六域权威入口不变；`/monitor→/overview`、`/research/data→/data`、
+  `/research/backtests→/research`、`/backtests→/research`、`/reports→/research`、
+  `/portfolio-allocation→/strategies`、`/portfolio-autopilot→/strategies`、
+  `/replay→/trading`；`/orders`、`/reconcile`、`/crypto-risk`、`/chat`、`/audit`
+  保留为域内详情。转向逐条声明 preserveQuery 与 keepHash，未知路径落到六域恢复页。
+  迁移表：`Frontend/frontend_docs/ROUTE_MIGRATION.md`。
+- 退休写客户端清理：删除策略生命周期（load/start/stop/pause/resume/unload/force-resume）、
+  参数写入、replay、未挂载的 backtests/candidates/autopilot、allocation upsert 与旧
+  Monitor 告警/等级写客户端；删除对应 hooks、组件、页面与 barrel 导出。
+  调用搜索：`artifacts/.../raw/retired-callers-search.txt`（30 个模式无匹配）。
+- 六域运维详情：`OpsDetailsPanel` 展示 Control 发布身份/健康/阻断原因、Execution
+  owner/lease/观察年龄与新鲜度门禁；交易页链接订单、对账与命令事实；风险页链接加密风险
+  详情；研究页链接数据、AI 建议与 AI 审计（标注“非交易审计”）。
+- 深链接：`/data` 支持 `dataset_id`/`job_id`（不在最近 100 条时显式说明）；`/research`
+  支持 `dataset_id`/`run_id`；`/risk` 支持 `command_id`；`/orders` 支持
+  `cl_ord_id`/`account_id`。迁移说明放在 `location.state`，刷新后目标页仍可独立访问。
+- 浏览器检查发现并修复：合法 `/health/trading` 503 被拦截器转成通用错误，页面丢失
+  reasons。`readTradingHealth` 改用 `validateStatus` 接受 200/503 并按同一 Zod 解析；
+  401/网络/错误 DTO 仍拒绝。新增 hook 测试。
+- 验证（本地）：前端 typecheck exit 0；lint 0 errors/4 warnings；测试 39 文件/303 tests
+  exit 0；coverage 39 文件/303 tests exit 0；build exit 0（构建后已恢复并行
+  `Frontend/tsconfig.tsbuildinfo` 原字节）。后端未改；相关套件 76 tests exit 0，P0 99
+  tests exit 0，0 skip。真实浏览器桌面/窄屏 iframe/键盘/深链刷新/401/503/错误 DTO/
+  过期/未知均有 DOM 证据；截图与物理窄屏窗口因宿主未绘制/未生效如实保留未完成。
+- 审核修复（round 1 fail 后）：`research.test.ts` 恢复 `GET /v1/allocations` 调用形状
+  行为测试并保留退休方法运行时守护（断言 5→5，全量 70→134，无净下降）；
+  `ROUTE_MIGRATION.md` 拆分 `POST /v1/killswitch`（已挂载但映射持久命令）与未挂载写端点；
+  `retiredClients` 增加 `@/pages` 运行时导出检查；退休调用搜索扩到 65 个模式并分类残留。
+  重新冻结后测试员 round 2 与全量门禁均通过（303 tests）。
+- 未执行：服务器预览、Demo/Live、真实账户、真实网络采集、真实 PG 历史导入。
+  本地 fixture 为真实 Control app 工厂 + 内存存储 + fake exchange，不是服务器验收。

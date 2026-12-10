@@ -1,16 +1,8 @@
 import { APIClient } from './client'
-import type {
-  AlertRule,
-  ActionResult,
-  KillSwitchState,
-  HealthResponse,
-  HealthDependency,
-} from '@/types'
+import type { KillSwitchState, HealthResponse, HealthDependency } from '@/types'
 
-// TODO: BLOCKED BY BACKEND API
-// The following capabilities are waiting for backend implementation:
-// - GET /v1/monitor/snapshot should return truly aggregated data without query parameters (Task 9.2)
-// - POST /v1/reconciler/trigger should support no-parameter trigger (Task 9.3)
+// 第四阶段：旧 Monitor 写客户端（告警规则/清除/ killswitch 等级）随旧页面退役。
+// 风险操作统一走 /v1/trading/control 的持久命令；这里只保留全局状态只读读取。
 
 export class MonitorAPI extends APIClient {
   async getSnapshot(): Promise<unknown> {
@@ -21,40 +13,8 @@ export class MonitorAPI extends APIClient {
     return this.get<unknown>('/v1/monitor/alerts')
   }
 
-  async createAlertRule(rule: AlertRule): Promise<ActionResult> {
-    return this.post<ActionResult>('/v1/monitor/rules', rule)
-  }
-
-  async deleteAlertRule(ruleName: string): Promise<ActionResult> {
-    return this.delete<ActionResult>(`/v1/monitor/rules/${encodeURIComponent(ruleName)}`)
-  }
-
-  async clearAlert(ruleName: string, reason?: string): Promise<ActionResult> {
-    return this.post<ActionResult>(`/v1/monitor/alerts/${encodeURIComponent(ruleName)}/clear`, {
-      reason,
-    })
-  }
-
-  async clearAllAlerts(reason?: string): Promise<ActionResult> {
-    return this.post<ActionResult>('/v1/monitor/alerts/clear-all', { reason })
-  }
-
   async getKillSwitch(): Promise<KillSwitchState> {
     return this.get<KillSwitchState>('/v1/killswitch')
-  }
-
-  async setKillSwitch(
-    scope: string,
-    level: number,
-    reason?: string,
-    updatedBy?: string
-  ): Promise<KillSwitchState> {
-    return this.post<KillSwitchState>('/v1/killswitch', {
-      scope,
-      level,
-      reason,
-      updated_by: updatedBy ?? 'frontend_user',
-    })
   }
 
   async getReadiness(): Promise<HealthResponse> {

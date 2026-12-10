@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import {
   ResearchBacktestForm,
   ResearchDatasetCatalog,
@@ -47,6 +47,26 @@ export function ConsoleResearch() {
     <div className="min-h-screen bg-gray-900">
       <PageHeader title="研究与回测" />
       <div className="space-y-6 p-6">
+        <nav aria-label="研究详情入口" className="flex flex-wrap gap-2 text-sm">
+          <Link
+            to="/data"
+            className="rounded border border-gray-700 bg-gray-800/40 px-3 py-2 text-gray-200 hover:bg-gray-700/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+          >
+            数据管理与数据集目录
+          </Link>
+          <Link
+            to="/chat"
+            className="rounded border border-gray-700 bg-gray-800/40 px-3 py-2 text-gray-200 hover:bg-gray-700/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+          >
+            AI 策略建议（非交易审计）
+          </Link>
+          <Link
+            to="/audit"
+            className="rounded border border-gray-700 bg-gray-800/40 px-3 py-2 text-gray-200 hover:bg-gray-700/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+          >
+            AI 建议审计（非交易审计）
+          </Link>
+        </nav>
         <section className="rounded-lg border border-gray-700 bg-gray-800/30 p-4 text-sm text-gray-300">
           <h2 className="text-base font-semibold text-white">独立研究工作域</h2>
           <p className="mt-2 text-xs text-gray-400">

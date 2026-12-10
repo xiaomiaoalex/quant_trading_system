@@ -2,6 +2,7 @@ import { Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import { Suspense } from 'react'
 import { AppShell } from '@/components/layout'
 import { LoadingSpinner } from '@/components/ui'
+import { LegacyRedirect, NotFoundPage, LEGACY_ROUTE_RULES } from './routes'
 import {
   ConsoleOverview,
   ConsoleStrategies,
@@ -9,17 +10,9 @@ import {
   ConsoleData,
   ConsoleResearch,
   ConsoleRisk,
-  Monitor,
   Reconcile,
-  Backtests,
-  Reports,
   Chat,
   Audit,
-  Replay,
-  ResearchData,
-  ResearchBacktests,
-  PortfolioAllocation,
-  PortfolioAutopilot,
   CryptoRiskOps,
   Orders,
 } from './pages'
@@ -40,6 +33,7 @@ function App() {
         <Suspense fallback={<PageFallback />}>
           <Routes>
             <Route path="/" element={<Navigate to="/overview" replace />} />
+            {/* 六个一级入口 */}
             <Route path="/overview" element={<ConsoleOverview />} />
             <Route path="/strategies" element={<ConsoleStrategies />} />
             <Route path="/trading" element={<ConsoleTrading />} />
@@ -47,20 +41,24 @@ function App() {
             <Route path="/research" element={<ConsoleResearch />} />
             <Route path="/risk" element={<ConsoleRisk />} />
 
-            {/* Existing working surfaces remain available until the next migration stage. */}
-            <Route path="/monitor" element={<Monitor />} />
-            <Route path="/research/data" element={<ResearchData />} />
-            <Route path="/research/backtests" element={<ResearchBacktests />} />
+            {/* 保留的域内详情：由对应六域入口链接进入，不作为一级导航 */}
             <Route path="/orders" element={<Orders />} />
             <Route path="/reconcile" element={<Reconcile />} />
-            <Route path="/backtests" element={<Backtests />} />
-            <Route path="/portfolio-allocation" element={<PortfolioAllocation />} />
-            <Route path="/portfolio-autopilot" element={<PortfolioAutopilot />} />
             <Route path="/crypto-risk" element={<CryptoRiskOps />} />
-            <Route path="/reports" element={<Reports />} />
             <Route path="/chat" element={<Chat />} />
             <Route path="/audit" element={<Audit />} />
-            <Route path="/replay" element={<Replay />} />
+
+            {/* 旧 URL 迁移：显式规则、保留声明的 query/hash、replace 跳转 */}
+            {LEGACY_ROUTE_RULES.map(rule => (
+              <Route
+                key={rule.from}
+                path={rule.from}
+                element={<LegacyRedirect rule={rule} />}
+              />
+            ))}
+
+            {/* 未知路径的可恢复落点 */}
+            <Route path="*" element={<NotFoundPage />} />
           </Routes>
         </Suspense>
       </div>

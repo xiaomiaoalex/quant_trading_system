@@ -378,7 +378,16 @@ describe('useConsoleFoundation：401/断网/错误 DTO/合法 503 分别处理�
       release: { release_id: 'rel-1', commit: 'abc', image_digest: '', environment: '' },
     }
     mockedGetRuntimeFacts.mockResolvedValue(baseFacts())
-    mockedApiGet.mockRejectedValue({ response: { status: 503, data: health } })
+    // 真实 axios 通过 validateStatus 把合法 503 作为可解析响应返回；
+    // 旧夹具直接拒绝并携带 response，实际拦截器不会产生该形状（浏览器检查
+    // 复现了 503 被误报为读取失败的缺陷）。这里按真实传输语义实现。
+    mockedApiGet.mockImplementation((async (
+      _url: string,
+      config?: { validateStatus?: (status: number) => boolean },
+    ) => {
+      if (config?.validateStatus?.(503)) return health
+      throw { code: 'HTTP_503', message: 'Request failed with status code 503' }
+    }) as never)
     renderWithClient(<Harness />)
     await screen.findByText('EXECUTION_INSTANCE_UNAVAILABLE', {}, { timeout: 4000 })
     expect(screen.getByText('BLOCKED')).toBeDefined()

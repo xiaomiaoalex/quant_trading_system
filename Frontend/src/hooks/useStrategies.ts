@@ -1,9 +1,12 @@
 // Target path: Frontend/src/hooks/useStrategies.ts
+//
+// 第四阶段：旧策略生命周期写 hooks（load/unload/start/stop/pause/resume/
+// force-resume/params 更新/safety-gate 开关）已随 410/未挂载端点退役删除。
+// 这里只保留真实可用的只读观察。
 
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import { strategiesAPI } from '@/api'
-import type { LoadStrategyPayload, NAVPoint, StrategyParams } from '@/types'
-import { formatAPIError } from '@/api/client'
+import type { NAVPoint } from '@/types'
 
 export const strategyKeys = {
   all: ['strategies'] as const,
@@ -11,28 +14,13 @@ export const strategyKeys = {
   loaded: () => [...strategyKeys.all, 'loaded'] as const,
   status: (deploymentId: string) => [...strategyKeys.all, 'status', deploymentId] as const,
   params: (strategyId: string) => [...strategyKeys.all, 'params', strategyId] as const,
-  code: (strategyId: string) => [...strategyKeys.all, 'code', strategyId] as const,
   codeView: (strategyId: string) => [...strategyKeys.all, 'code-view', strategyId] as const,
   events: (deploymentId: string) => [...strategyKeys.all, 'events', deploymentId] as const,
   signals: (deploymentId: string) => [...strategyKeys.all, 'signals', deploymentId] as const,
   errors: (deploymentId: string) => [...strategyKeys.all, 'errors', deploymentId] as const,
   fills: (deploymentId: string) => [...strategyKeys.all, 'fills', deploymentId] as const,
   tradingPairs: () => [...strategyKeys.all, 'trading-pairs'] as const,
-  safetyGate: () => [...strategyKeys.all, 'safety-gate'] as const,
   autoPaused: () => [...strategyKeys.all, 'auto-paused'] as const,
-}
-
-function invalidateStrategyLists(queryClient: ReturnType<typeof useQueryClient>) {
-  queryClient.invalidateQueries({
-    queryKey: strategyKeys.loaded(),
-    exact: true,
-    refetchType: 'active',
-  })
-  queryClient.invalidateQueries({
-    queryKey: strategyKeys.registry(),
-    exact: true,
-    refetchType: 'active',
-  })
 }
 
 export function useStrategyRegistry() {
@@ -77,17 +65,6 @@ export function useStrategyParams(strategyId: string) {
   })
 }
 
-export function useLatestStrategyCode(strategyId: string) {
-  return useQuery({
-    queryKey: strategyKeys.code(strategyId),
-    queryFn: () => strategiesAPI.getLatestStrategyCode(strategyId),
-    staleTime: 30_000,
-    retry: 1,
-    enabled: !!strategyId,
-    throwOnError: false,
-  })
-}
-
 export function useStrategyCodeView(strategyId: string) {
   return useQuery({
     queryKey: strategyKeys.codeView(strategyId),
@@ -99,90 +76,6 @@ export function useStrategyCodeView(strategyId: string) {
   })
 }
 
-interface UseDeploymentMutationResult<TInput = void> {
-  mutateAsync: (input: TInput) => Promise<boolean>
-  isPending: boolean
-  error: string | null
-}
-
-export function useLoadStrategy(): UseDeploymentMutationResult<{
-  strategyId: string
-  payload: LoadStrategyPayload
-}> {
-  const queryClient = useQueryClient()
-  const mutation = useMutation({
-    mutationFn: ({ strategyId, payload }: { strategyId: string; payload: LoadStrategyPayload }) =>
-      strategiesAPI.loadStrategy(strategyId, payload),
-    onSuccess: () => {
-      invalidateStrategyLists(queryClient)
-    },
-  })
-
-  return {
-    mutateAsync: async (input) => {
-      try {
-        await mutation.mutateAsync(input)
-        return true
-      } catch {
-        return false
-      }
-    },
-    isPending: mutation.isPending,
-    error: mutation.error ? formatAPIError(mutation.error) : null,
-  }
-}
-
-function useRuntimeMutation(
-  mutationFn: () => Promise<unknown>,
-): UseDeploymentMutationResult<void> {
-  const queryClient = useQueryClient()
-  const mutation = useMutation({
-    mutationFn,
-    onSuccess: () => {
-      invalidateStrategyLists(queryClient)
-    },
-  })
-
-  return {
-    mutateAsync: async () => {
-      try {
-        await mutation.mutateAsync()
-        return true
-      } catch {
-        return false
-      }
-    },
-    isPending: mutation.isPending,
-    error: mutation.error ? formatAPIError(mutation.error) : null,
-  }
-}
-
-export function useUnloadStrategy(deploymentId: string) {
-  return useRuntimeMutation(() => strategiesAPI.unloadStrategy(deploymentId))
-}
-
-export function useStartStrategy(deploymentId: string) {
-  return useRuntimeMutation(() => strategiesAPI.startStrategy(deploymentId))
-}
-
-export function useStopStrategy(deploymentId: string) {
-  return useRuntimeMutation(() => strategiesAPI.stopStrategy(deploymentId))
-}
-
-export function usePauseStrategy(deploymentId: string) {
-  return useRuntimeMutation(() => strategiesAPI.pauseStrategy(deploymentId))
-}
-
-export function useResumeStrategy(deploymentId: string) {
-  return useRuntimeMutation(() => strategiesAPI.resumeStrategy(deploymentId))
-}
-
-// Optional clearer aliases for future callers
-export const useStartDeployment = useStartStrategy
-export const useStopDeployment = useStopStrategy
-export const usePauseDeployment = usePauseStrategy
-export const useResumeDeployment = useResumeStrategy
-
 // E5: Auto-pause hooks
 export function useAutoPausedStrategies() {
   return useQuery({
@@ -193,46 +86,6 @@ export function useAutoPausedStrategies() {
     retry: 1,
     throwOnError: false,
   })
-}
-
-export function useForceResumeStrategy(deploymentId: string) {
-  const queryClient = useQueryClient()
-  return useMutation({
-    mutationFn: () => strategiesAPI.forceResumeStrategy(deploymentId),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: strategyKeys.autoPaused() })
-      queryClient.invalidateQueries({ queryKey: strategyKeys.loaded() })
-    },
-  })
-}
-export const useUnloadDeployment = useUnloadStrategy
-
-export function useUpdateStrategyParams(strategyId: string) {
-  const queryClient = useQueryClient()
-
-  const mutation = useMutation({
-    mutationFn: (params: StrategyParams) => strategiesAPI.updateParams(strategyId, params),
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: strategyKeys.params(strategyId),
-        exact: true,
-        refetchType: 'active',
-      })
-    },
-  })
-
-  return {
-    mutateAsync: async (params: StrategyParams): Promise<boolean> => {
-      try {
-        const result = await mutation.mutateAsync(params)
-        return result.success
-      } catch {
-        return false
-      }
-    },
-    isPending: mutation.isPending,
-    error: mutation.error ? formatAPIError(mutation.error) : null,
-  }
 }
 
 export function useStrategyEvents(deploymentId: string, eventType?: string) {
@@ -290,49 +143,6 @@ export function useTradingPairs(statusFilter = 'TRADING', quoteAsset = 'USDT') {
     retry: 2,
     throwOnError: false,
   })
-}
-
-export function useSafetyGate() {
-  const queryClient = useQueryClient()
-
-  const query = useQuery({
-    queryKey: strategyKeys.safetyGate(),
-    queryFn: () => strategiesAPI.getSafetyGateStatus(),
-    staleTime: 10_000,
-    refetchInterval: 10_000,
-    retry: 2,
-    throwOnError: false,
-  })
-
-  const mutation = useMutation({
-    mutationFn: ({ enabled, confirmed }: { enabled: boolean; confirmed?: boolean }) =>
-      strategiesAPI.setSafetyGateEnabled(enabled, confirmed ?? false),
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: strategyKeys.safetyGate(),
-        exact: true,
-        refetchType: 'active',
-      })
-      queryClient.invalidateQueries({
-        queryKey: ['monitor', 'snapshot'],
-        exact: true,
-        refetchType: 'active',
-      })
-    },
-  })
-
-  const enable = async (confirmed = false) => mutation.mutateAsync({ enabled: true, confirmed })
-  const disable = async () => mutation.mutateAsync({ enabled: false })
-
-  return {
-    status: query.data ?? null,
-    isLoading: query.isLoading,
-    isError: query.isError,
-    error: query.error ? formatAPIError(query.error) : null,
-    isPending: mutation.isPending,
-    enable,
-    disable,
-  }
 }
 
 export function useDeploymentNAV(deploymentId: string, enabled = true) {
