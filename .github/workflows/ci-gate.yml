@@ -433,6 +433,7 @@ jobs:
       - name: Require a working Docker daemon for the production guard probe
         shell: pwsh
         run: |
+          Start-Service -Name docker -ErrorAction Stop
           docker version
           if ($LASTEXITCODE -ne 0) {
             Write-Error "GUARD_DOCKER_UNAVAILABLE: the required phase-6 guard probe needs a running Docker daemon"

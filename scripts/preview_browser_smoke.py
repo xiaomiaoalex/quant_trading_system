@@ -101,6 +101,7 @@ def _run_browser_checks(
         page.on("pageerror", lambda exc: page_errors.append(str(exc)))
         try:
             page.goto(paths["deep_link"], wait_until="domcontentloaded", timeout=30_000)
+            page.get_by_label("Password").wait_for(timeout=30_000)
             body = page.locator("body").inner_text()
             outcomes["unauthenticated_deep_link_rejected"]["ok"] = (
                 "Password" in body and "Sign in" in body
@@ -120,7 +121,8 @@ def _run_browser_checks(
 
             page.get_by_label("Password").fill(password)
             page.get_by_role("button", name="Sign in").click()
-            page.wait_for_timeout(2500)
+            sign_out = page.get_by_role("button", name=f"Sign out ({username})")
+            sign_out.wait_for(timeout=30_000)
             body = page.locator("body").inner_text()
             outcomes["login_succeeded"]["ok"] = (
                 "Password" not in body and f"Sign out ({username})" in body
@@ -128,6 +130,7 @@ def _run_browser_checks(
             outcomes["login_succeeded"]["detail"] = "operator identity replaced login form"
 
             page.goto(paths["profile"], wait_until="domcontentloaded", timeout=30_000)
+            sign_out.wait_for(timeout=30_000)
             profile_body = page.locator("body").inner_text()
             outcomes["identity_visible"]["ok"] = f"Sign out ({username})" in profile_body
             outcomes["identity_visible"]["detail"] = "operator identity visible in Topbar"

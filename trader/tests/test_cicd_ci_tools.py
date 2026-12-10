@@ -304,6 +304,7 @@ def test_phase6_guard_job_fails_closed_when_the_probe_would_skip(tmp_path, monke
     """A required Windows guard job must not turn missing Docker into green."""
     text = (ROOT / ".github/workflows/ci-gate.yml").read_text(encoding="utf-8")
     block = text.split("  phase6-guard-gate:", 1)[1].split("\n  compose-config-gate:", 1)[0]
+    assert "Start-Service -Name docker -ErrorAction Stop" in block
     assert "docker version" in block
     assert "GUARD_DOCKER_UNAVAILABLE" in block
     assert "requirements-ci.windows.constraints.txt" in block

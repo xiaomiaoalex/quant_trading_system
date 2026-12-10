@@ -89,3 +89,10 @@ def test_default_browser_paths_match_the_current_frontend_routes():
     assert 'parser.add_argument("--profile-path", default="/monitor")' in smoke_source
     assert 'parser.add_argument("--trading-path", default="/health/trading")' in smoke_source
     assert smoke.PROTECTED_READONLY_STATUSES == frozenset({200, 503})
+
+
+def test_browser_smoke_waits_for_async_authentication_state():
+    source = (ROOT / "scripts" / "preview_browser_smoke.py").read_text(encoding="utf-8")
+    assert 'page.get_by_label("Password").wait_for(timeout=30_000)' in source
+    assert 'sign_out = page.get_by_role("button", name=f"Sign out ({username})")' in source
+    assert source.count("sign_out.wait_for(timeout=30_000)") == 2
