@@ -88,6 +88,7 @@
    "test_cicd_preview_browser_smoke.py",
    "test_cicd_preview_env.py",
    "test_cicd_preview_stack_gate.py",
+   "test_cicd_preview_supersede.py",
    "test_cicd_release_provenance.py",
    "test_cicd_ruleset.py",
    "test_cicd_runtime_binding.py",
