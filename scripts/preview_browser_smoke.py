@@ -101,11 +101,12 @@ def _run_browser_checks(
         page.on("pageerror", lambda exc: page_errors.append(str(exc)))
         try:
             page.goto(paths["deep_link"], wait_until="domcontentloaded", timeout=30_000)
-            page.get_by_label("Password").wait_for(timeout=30_000)
-            page.get_by_role("button", name="Sign in").wait_for(timeout=30_000)
-            body = page.locator("body").inner_text()
+            password_input = page.get_by_label("Password")
+            sign_in = page.get_by_role("button", name="Sign in")
+            password_input.wait_for(timeout=30_000)
+            sign_in.wait_for(timeout=30_000)
             outcomes["unauthenticated_deep_link_rejected"]["ok"] = (
-                "Password" in body and "Sign in" in body
+                password_input.is_visible() and sign_in.is_visible()
             )
             outcomes["unauthenticated_deep_link_rejected"]["detail"] = "login form required"
 
