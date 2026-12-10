@@ -544,7 +544,7 @@ jobs:
   pr-preview-smoke-gate:
     name: PR Candidate Image and Browser Smoke
     # Always registered so ci-required never sees a skipped dependency.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: [manifest-gate]
     env:

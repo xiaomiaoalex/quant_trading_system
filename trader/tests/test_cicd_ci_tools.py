@@ -83,8 +83,9 @@ def test_preview_job_checks_out_every_event_and_only_browses_containers():
     assert "if: github.event_name == 'pull_request'" in block
     assert "if: github.event_name != 'pull_request'" in block
     assert "ref: ${{ github.event.pull_request.head.sha }}" in block
+    assert "runs-on: ubuntu-24.04" in block
     assert "ImageID" not in block
-    assert "row.get('ID')" in block
+    assert "scripts/verify_preview_running_images.py" in block
 
 
 def _coverage_xml(tmp_path, hits):
