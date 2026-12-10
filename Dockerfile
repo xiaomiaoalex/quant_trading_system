@@ -46,7 +46,7 @@ ENV PATH="/usr/lib/postgresql/16/bin:${PATH}"
 # all security fixes available in the configured repositories. The image is
 # still scanned after the build, so new findings are caught rather than ignored.
 RUN apt-get update \
-    && apt-get upgrade -y --no-install-recommends \
+    && apt-get install --only-upgrade -y --no-install-recommends libc-bin libc6 libssl3t64 libzstd1 openssl openssl-provider-legacy zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

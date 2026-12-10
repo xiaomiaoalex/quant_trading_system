@@ -107,7 +107,7 @@ def test_alert_sink_carries_the_same_preview_identity_as_application_services():
                 },
             },
             "alert-sink": {
-                "image": values["QTS_PREVIEW_RUNTIME_IMAGE"],
+                "image": "python:3.12-slim",
                 "labels": {
                     "com.qts.preview.runtime_image_id": values["QTS_PREVIEW_RUNTIME_IMAGE_ID"],
                     "com.qts.preview.commit": values["QTS_PREVIEW_COMMIT"],

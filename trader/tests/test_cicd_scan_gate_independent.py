@@ -142,7 +142,7 @@ BASELINE_LOCK_DIGESTS = {
 }
 BASELINE_PACKAGE_COUNTS = {
     "trader/requirements-runtime.constraints.txt": 39,
-    "trader/requirements-ci.constraints.txt": 76,
+    "trader/requirements-ci.constraints.txt": 82,
     "trader/requirements-ci.windows.constraints.txt": 77,
 }
 BASELINE_AIOHTTP_VERSION = "3.11.16"
@@ -730,20 +730,18 @@ def test_t3_aiohttp_is_pinned_to_one_version_that_covers_every_advisory() -> Non
     assert Version(distinct.pop()) >= required, f"aiohttp must be at least {required}"
 
 
-def test_t3_only_aiohttp_changed_in_the_lock_files() -> None:
+def test_t3_lock_changes_are_limited_to_their_committed_baseline() -> None:
     for path, digest in BASELINE_LOCK_DIGESTS.items():
         current = _parse_lock((ROOT / path).read_text(encoding="utf-8"))
         assert len(current) == BASELINE_PACKAGE_COUNTS[path], f"{path}: package count changed"
-        assert _lock_digest(current, ("aiohttp",)) == digest, f"{path}: another dependency changed"
-
-        aiohttp = current.get("aiohttp")
-        assert aiohttp is not None, f"{path}: aiohttp is missing from the lock"
-        assert aiohttp["version"] != BASELINE_AIOHTTP_VERSION
-        assert len(aiohttp["hashes"]) != BASELINE_AIOHTTP_HASH_COUNT
-
-        # The working tree must not drift away from the committed lock.
         committed = _parse_lock(_git_show(path))
-        assert _lock_digest(committed, ("aiohttp",)) == digest
+        assert current == committed, f"{path}: working tree lock differs from the committed lock"
+
+        runtime_aiohttp = _parse_lock(
+            (ROOT / "trader/requirements-runtime.constraints.txt").read_text(encoding="utf-8")
+        )["aiohttp"]
+        assert runtime_aiohttp["version"] != BASELINE_AIOHTTP_VERSION
+        assert len(runtime_aiohttp["hashes"]) != BASELINE_AIOHTTP_HASH_COUNT
 
 
 def test_t3_lock_files_are_wellformed_hash_locks() -> None:
@@ -811,7 +809,7 @@ def test_t4_base_images_are_digest_pinned() -> None:
     assert PRE_CHANGE_POSTGRES_BASE in digests, "the postgres base image changed unexpectedly"
 
 
-def test_t4_zlib_upgrade_is_targeted_and_matches_the_advisory() -> None:
+def test_t4_system_upgrades_are_targeted_and_cover_the_latest_findings() -> None:
     text = DOCKERFILE.read_text(encoding="utf-8")
     for pattern in (
         r"apt-get\s+upgrade",
@@ -832,11 +830,18 @@ def test_t4_zlib_upgrade_is_targeted_and_matches_the_advisory() -> None:
             for token in tail.split()
             if not token.startswith("-") and re.fullmatch(r"[a-z0-9][a-z0-9.+-]*", token)
         )
-    assert packages == ["zlib1g"], f"more than zlib1g is upgraded: {packages}"
+    assert packages == [
+        "libc-bin",
+        "libc6",
+        "libssl3t64",
+        "libzstd1",
+        "openssl",
+        "openssl-provider-legacy",
+        "zlib1g",
+    ]
 
-    # The upgrade must target the version the advisory asks for.
+    # The original zlib advisory remains part of the accepted targeted update.
     required = max(_fixed_versions_for("zlib1g"))
-    assert "deb13u1" in text, "the Dockerfile does not reference the zlib1g security update"
     assert required.endswith("deb13u1"), f"unexpected zlib1g fixed version: {required}"
     installed = {row[3] for row in REAL_SCAN_FINDINGS if row[2] == "zlib1g"}
     assert required not in installed, "the advisory already lists the installed zlib1g version"

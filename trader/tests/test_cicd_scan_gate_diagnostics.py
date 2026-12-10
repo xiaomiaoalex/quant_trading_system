@@ -156,10 +156,19 @@ def test_dockerfile_pins_both_base_images_by_digest():
         assert re.search(r"@sha256:[0-9a-f]{64}(\s+AS\s+\S+)?$", line.strip()), line
 
 
-def test_dockerfile_applies_the_zlib_security_update():
+def test_dockerfile_applies_targeted_system_security_updates():
     text = DOCKERFILE.read_text(encoding="utf-8")
     assert "--only-upgrade" in text
-    assert "zlib1g" in text
+    for package in (
+        "libc-bin",
+        "libc6",
+        "libssl3t64",
+        "libzstd1",
+        "openssl",
+        "openssl-provider-legacy",
+        "zlib1g",
+    ):
+        assert package in text
     # The targeted upgrade must not turn into a blanket "upgrade everything".
     assert "apt-get upgrade" not in text
 

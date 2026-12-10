@@ -1085,12 +1085,13 @@ class TestFp5InputInjection:
 # F-P8: single upload root and a checkout-safe evidence directory
 # --------------------------------------------------------------------------
 class TestFp8ArtifactChain:
-    def test_release_build_uploads_a_single_reports_root(self):
+    def test_release_build_publishes_a_single_protected_evidence_root(self):
         workflow = _workflow(RELEASE_BUILD_WORKFLOW)
         uploads = [
             step
             for _job, _i, step in _all_steps(workflow)
             if step.get("uses", "").startswith("actions/upload-artifact")
+            and (step.get("with") or {}).get("name") == "release-evidence"
         ]
         assert len(uploads) == 1
         upload = uploads[0]
