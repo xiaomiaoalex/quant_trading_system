@@ -164,8 +164,10 @@ def test_dockerfile_applies_targeted_system_security_updates():
         "libc6",
         "libssl3t64",
         "libzstd1",
+        "login.defs",
         "openssl",
         "openssl-provider-legacy",
+        "passwd",
         "zlib1g",
     ):
         assert package in text

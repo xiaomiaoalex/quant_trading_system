@@ -835,8 +835,10 @@ def test_t4_system_upgrades_are_targeted_and_cover_the_latest_findings() -> None
         "libc6",
         "libssl3t64",
         "libzstd1",
+        "login.defs",
         "openssl",
         "openssl-provider-legacy",
+        "passwd",
         "zlib1g",
     ]
 

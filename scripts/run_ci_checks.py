@@ -325,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
                         "--cov=trader",
                         "--cov-branch",
                         f"--cov-report=xml:{scope['coverage']}",
+                        f"--cov-report=json:{reports_dir / 'coverage.json'}",
                         "--cov-report=term-missing",
                         "--cov-fail-under=0",
                     ]

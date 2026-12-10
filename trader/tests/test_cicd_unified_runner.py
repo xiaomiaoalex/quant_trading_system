@@ -152,6 +152,12 @@ def test_required_junit_evidence_is_declared_for_all_test_scopes():
     assert "coverage" in run_ci_checks.SCOPES["offline"]["checks"]
 
 
+def test_offline_pytest_generates_every_required_coverage_artifact():
+    source = (ROOT / "scripts/run_ci_checks.py").read_text(encoding="utf-8")
+    assert "--cov-report=xml:{scope['coverage']}" in source
+    assert "--cov-report=json:{reports_dir / 'coverage.json'}" in source
+
+
 def test_unsupported_platform_scope_has_no_silent_success():
     for scope, spec in run_ci_checks.SCOPES.items():
         assert spec["platforms"], scope
