@@ -170,11 +170,12 @@ interface HistoryJobCreateRequest {
   source?: 'binance_vision' // 固定值，省略即默认；提交其它值 → 422
   market?: 'spot'          // 固定值，省略即默认；提交其它值 → 422
   interval?: '1m'          // 固定值，省略即默认；提交其它值 → 422
-  requested_by?: string
+  requested_by?: string       // 旧字段兼容；服务端忽略，身份取认证会话
 }
 ```
 
-错误语义：400 请求非法（不支持的 symbol / 非法月份 / 月份未结束）· 409 状态冲突（重试非 FAILED 任务）·
+错误语义：400 请求非法（不支持的 symbol / 非法月份 / 月份未结束）· 401 未认证 ·
+403 CSRF 失败（均无采集副作用）· 409 状态冲突（重试非 FAILED 任务）·
 503 PostgreSQL 不可用（不创建假任务）。
 
 归档是否存在**不在提交阶段判定**（提交路径不做任何远程 HTTP）：提交正常返回 202，
@@ -236,6 +237,40 @@ interface ResearchBacktestCreateRequest {
   收益与回撤、成交与拒绝统计、限制说明。
 - `engine` / `purpose` / `module_path` 由系统固定或来自后端已安装列表，前端不提供手填代码、
   不上传策略源码、不触发任何部署动作。
+
+## 5.3 风险控制与命令查询
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/v1/trading/control` | `BLOCK_NEW_RISK` / `RESUME_NEW_RISK` / `CANCEL_ALL` / `RECONNECT` / `RESOLVE`（202） |
+| GET | `/v1/commands?account_id=&limit=&offset=` | 账户隔离的最近命令列表 |
+| GET | `/v1/commands/{command_id}?account_id=` | 单条命令的持久投影与子命令 |
+
+控制请求：
+
+```typescript
+interface TradingControlRequest {
+  command_id: string
+  account_id: string
+  action: 'BLOCK_NEW_RISK' | 'RESUME_NEW_RISK' | 'CANCEL_ALL' | 'RECONNECT' | 'RESOLVE'
+  reason?: string        // 控制请求持久原因（四类动作均可）；最多 500 字符
+  code?: string          // 仅 RESOLVE
+  evidence?: Record<string, unknown> // 仅 RESOLVE；规则见 INTERFACE_CONTRACTS 13.4
+}
+```
+
+命令投影包含 `command_id`、`cl_ord_id`、`kind`、`action`、`status`、`error`、`actor`、
+`order_status`、`reason`、`resolution_code`、`evidence`、`created_at_ms`、`updated_at_ms`、
+`parent_command_id`、`children[]`。缺失时间返回 `null`，不得显示为 0。`CANCEL_ALL` 的父状态
+不等于所有子撤单完成；前端必须展示每个子命令的 confirmed/failed/unknown。`children[]` 只来自
+受理时真实生成并持久化的 CANCEL 子命令（`kind=CANCEL`、`command_id={parent}:{cl_ord_id}`，
+且 `cl_ord_id` 属于该 CANCEL_ALL 受理时持久化的 `active_orders` 捕获集）；父 id 可含 `:`，
+反推按完整 `:{cl_ord_id}` 后缀精确匹配，不得用任意命令名前缀、`split(":")` 或形状相同的
+ID 推断父子关系。Execution 恢复排队控制命令时必须用持久 reason 重建同一幂等身份。
+列表 `limit` 1..200、默认 50，`has_more` 为真时只展示最近记录。
+响应丢失时按同一 `command_id` 查询，不自动重试或生成新命令；详情 404、网络错误与空列表分列。
+RESOLVE 与其他四类控制动作一致：提交前必须显示账户与当前执行可达性，并明确证据会按原样
+持久化/展示，要求一次显式确认；不提供任意 JSON 解锁。
 
 ## 6. AI Lab
 

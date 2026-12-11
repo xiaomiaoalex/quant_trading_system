@@ -719,10 +719,15 @@ interface GetLatestSnapshotParams {
 请求 / 响应模型见 `contract_models.md` §5.2，端点细节见 `contract_endpoints.md` §5.2。
 历史任务 / 数据集新增可选字段 `research_dataset_id: string | null`（指向 `ds_*`）。
 
-前端行为约定（路由 `/research/data`、`/research/backtests`）：
+前端行为约定（2026-12-10 起权威路由为 `/data`、`/research`；旧 `/research/data`、
+`/research/backtests` 按 [ROUTE_MIGRATION.md](ROUTE_MIGRATION.md) 转向并保留
+`dataset_id`/`run_id`/`job_id`）：
 
-- `/research/data` 展示 Research 数据集目录（只读元数据），并复用既有历史归档导入能力
-  （下载 → SHA-256 校验 → 发布 Binance 官方整月 BTCUSDT/ETHUSDT 1m 数据）。
+- `/data` 展示 Research 数据集目录（只读元数据）与历史归档导入能力
+  （下载 → SHA-256 校验 → 发布 Binance 官方整月 BTCUSDT/ETHUSDT 1m 数据）；
+  支持 `?dataset_id=` 选择数据集、`?job_id=` 定位历史任务（不在最近 100 条时显式说明）。
+- `/research` 负责回测提交、运行列表与运行详情；`?dataset_id=`、`?run_id=` 可深链恢复。
+  旧 `/research/backtests` 地址转向 `/research`。
 - 只有 `official_eligible === true` 的 Research 数据集允许提交回测；资格不足或数据集资格
   查询失败时禁用提交按钮并展示明确原因。
 - 单币、单月、单数据集：一次只提交一个 `dataset_id`。

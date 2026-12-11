@@ -204,7 +204,7 @@ class BinanceSpotDemoBroker(BrokerPort):
         self._account_cache: Optional[Dict[str, Any]] = None
         self._time_offset_ms: int = 0
         self._time_offset_synced: bool = False
-        self._time_sync_lock = asyncio.Lock()
+        self._time_sync_task: Optional[asyncio.Task[int]] = None
         # 额外安全余量，避免“ahead of server time”边界误差
         self._timestamp_safety_margin_ms: int = 150
         self._proxy_failover = get_proxy_failover_controller()
@@ -283,6 +283,9 @@ class BinanceSpotDemoBroker(BrokerPort):
             "PENDING_CANCEL": OrderStatus.CANCEL_PENDING,
             "REJECTED": OrderStatus.REJECTED,
             "EXPIRED": OrderStatus.CANCELLED,
+            # Spot STP can expire a resting order when it would self-trade.
+            # It is terminal and must be classified, not crash the recovery read.
+            "EXPIRED_IN_MATCH": OrderStatus.CANCELLED,
         }
 
         if raw in mapping:
@@ -314,13 +317,18 @@ class BinanceSpotDemoBroker(BrokerPort):
             return
         await self._refresh_time_offset()
 
+    async def _fetch_time_offset(self) -> int:
+        server_time_ms = await self.get_server_time()
+        local_time_ms = int(time.time() * 1000)
+        self._time_offset_ms = server_time_ms - local_time_ms
+        self._time_offset_synced = True
+        return self._time_offset_ms
+
     async def _refresh_time_offset(self) -> int:
-        async with self._time_sync_lock:
-            server_time_ms = await self.get_server_time()
-            local_time_ms = int(time.time() * 1000)
-            self._time_offset_ms = server_time_ms - local_time_ms
-            self._time_offset_synced = True
-            return self._time_offset_ms
+        if self._time_sync_task is None or self._time_sync_task.done():
+            time_sync_task = asyncio.create_task(self._fetch_time_offset())
+            self._time_sync_task = time_sync_task
+        return await asyncio.shield(self._time_sync_task)
 
     async def _ensure_session(self) -> None:
         if self._session is not None:
@@ -547,6 +555,10 @@ class BinanceSpotDemoBroker(BrokerPort):
         if avg_price_raw in (None, "", "0.00000000"):
             avg_price_raw = "0"
 
+        limit_price_raw = data.get("price")
+        if limit_price_raw in (None, "", "0.00000000"):
+            limit_price_raw = "0"
+
         return BrokerOrder(
             broker_order_id=str(data.get("orderId", "")),
             cl_ord_id=str(data.get("clientOrderId", "")),
@@ -558,6 +570,7 @@ class BinanceSpotDemoBroker(BrokerPort):
             average_price=Decimal(str(avg_price_raw)),
             status=self._parse_order_status(str(data.get("status", ""))),
             created_at=datetime.fromtimestamp(transact_time / 1000, tz=timezone.utc),
+            limit_price=Decimal(str(limit_price_raw)),
         )
 
     async def place_order(

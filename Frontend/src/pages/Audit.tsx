@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { LoadingState, ErrorState, EmptyState } from '@/components/ui'
 import { useAuditEntries, useAuditEntry } from '@/hooks'
 import { PageHeader } from '@/components/layout'
@@ -45,7 +46,13 @@ export function Audit() {
 
   return (
     <div className="min-h-screen bg-gray-900">
-      <PageHeader title="Audit">
+      <PageHeader title="AI 建议审计（非交易审计）">
+        <Link
+          to="/research"
+          className="rounded-md bg-gray-800 px-3 py-1.5 text-sm font-medium text-gray-300 hover:bg-gray-700"
+        >
+          返回研究与回测
+        </Link>
         {isFetching && <span className="text-xs text-accent-3">Refreshing...</span>}
         <button
           onClick={() => refetch()}

@@ -1,4 +1,5 @@
 import { useState, useCallback, useRef, useEffect, memo } from 'react'
+import { Link } from 'react-router-dom'
 import { clsx } from 'clsx'
 import { LoadingState, ErrorState, EmptyState, ConfirmDialog } from '@/components/ui'
 import { useChatSessions, useChatHistory, useChatSession, useSendMessage, useCreateSession, useDeleteSession, useApproveStrategy, useRejectStrategy } from '@/hooks'
@@ -222,12 +223,20 @@ export function Chat() {
                   </svg>
                 </button>
                 <div className="min-w-0">
-                  <h2 className="text-lg font-semibold text-white truncate">AI Strategy Chat</h2>
+                  <h2 className="text-lg font-semibold text-white truncate">
+                    AI 策略建议（非交易审计）
+                  </h2>
                   <p className="text-xs text-accent-3 truncate">
                     Session: <span className="font-mono text-gray-300" title={selectedSessionId ?? ''}>{selectedSessionId?.slice(0, 8)}</span>
                     · {messages?.length ?? 0} messages
                   </p>
                 </div>
+                <Link
+                  to="/research"
+                  className="rounded-md bg-gray-800 px-3 py-1.5 text-xs font-medium text-gray-300 hover:bg-gray-700"
+                >
+                  返回研究与回测
+                </Link>
               </div>
               {isWaitingApproval && (
                 <div className="flex gap-2">

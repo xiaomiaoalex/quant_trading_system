@@ -10,9 +10,12 @@ import pytest
 
 from trader.api.auth import AuthSettings, MemorySessionStore, hash_password
 from trader.api.trading_app import create_trading_app
+from trader.tests.fakes.research_eligibility import always_eligible, trust_memory_dataset
 from trader.tests.test_trading_service import Clock, FakeExchange, bootstrap, command, make_service
 from trader.trading.jobs import BacktestApplication, MemoryResearchStore
+from trader.trading.risk import RiskPolicy
 from trader.trading.service import TradingService
+from trader.trading.store import MemoryTradingStore
 
 PASSWORD = "correct horse battery staple"
 
@@ -45,7 +48,7 @@ async def build_client(*, ready=True, reasons=(), research=False):
         require_auth=True,
     )
     store = MemoryResearchStore() if research else None
-    application = BacktestApplication(store) if research else None
+    application = BacktestApplication(store, eligibility=always_eligible) if research else None
     app = create_trading_app(
         trading_service=service,
         research_store=store,
@@ -56,6 +59,44 @@ async def build_client(*, ready=True, reasons=(), research=False):
     )
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver")
     return client, service, store
+
+
+async def build_split_client():
+    """Control API with defer_send plus a separate execution owner."""
+    store = MemoryTradingStore()
+    policy = RiskPolicy(fee_rate=Decimal("0.001"))
+    control = TradingService(
+        store=store,
+        exchange=FakeExchange(),
+        policy=policy,
+        clock=Clock(),
+        defer_send=True,
+    )
+    execution = TradingService(
+        store=store,
+        exchange=FakeExchange(),
+        policy=policy,
+        clock=Clock(),
+    )
+    await bootstrap(execution)
+    sessions = MemorySessionStore()
+    settings = AuthSettings(
+        username="owner",
+        password_hash=hash_password(PASSWORD),
+        secure_cookie=False,
+        origin="http://testserver",
+        require_auth=True,
+    )
+    app = create_trading_app(
+        trading_service=control,
+        research_store=None,
+        research_application=None,
+        sessions=sessions,
+        auth_settings=settings,
+        readiness_provider=Runtime(execution),
+    )
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver")
+    return client, control, execution
 
 
 async def login(client):
@@ -75,6 +116,10 @@ def order_payload(**overrides):
         "qty": "1",
         "price": "100",
         "deployment_id": "dep-1",
+        "order_type": "LIMIT",
+        "book_id": "book:test",
+        "price_source": "MANUAL_LIMIT",
+        "price_at_ms": 1_000_000,
     }
     values.update(overrides)
     return values
@@ -291,6 +336,7 @@ async def test_research_api_returns_a_durable_run_id_and_rejects_vectorbt_admiss
         )
         assert dataset_response.status_code == 201, dataset_response.text
         dataset_id = dataset_response.json()["dataset_id"]
+        trust_memory_dataset(store, dataset_id)
 
         manifest = {
             "dataset_ids": [dataset_id],
@@ -386,6 +432,54 @@ async def test_control_actions_are_commands_with_audit_identity():
         await client.aclose()
 
 
+@pytest.mark.asyncio
+async def test_reason_bearing_control_survives_the_control_execution_split():
+    client, _, execution = await build_split_client()
+    try:
+        csrf = await login(client)
+        blocked = await client.post(
+            "/v1/trading/control",
+            json={
+                "command_id": "ctl-split-block",
+                "account_id": "acct",
+                "action": "BLOCK_NEW_RISK",
+                "reason": "operator maintenance",
+            },
+            headers={"x-csrf-token": csrf},
+        )
+        assert blocked.status_code == 202
+        assert blocked.json()["status"] == "QUEUED"
+
+        receipts = await execution.resume_queued("acct")
+        assert [(item.command_id, item.status) for item in receipts] == [
+            ("ctl-split-block", "CONFIRMED")
+        ]
+        detail = await client.get("/v1/commands/ctl-split-block", params={"account_id": "acct"})
+        assert detail.status_code == 200
+        assert detail.json()["status"] == "CONFIRMED"
+        assert detail.json()["reason"] == "operator maintenance"
+
+        resumed = await client.post(
+            "/v1/trading/control",
+            json={
+                "command_id": "ctl-split-resume",
+                "account_id": "acct",
+                "action": "RESUME_NEW_RISK",
+                "reason": "maintenance finished",
+            },
+            headers={"x-csrf-token": csrf},
+        )
+        assert resumed.status_code == 202
+        assert resumed.json()["status"] == "QUEUED"
+        receipts = await execution.resume_queued("acct")
+        assert [(item.command_id, item.status) for item in receipts] == [
+            ("ctl-split-resume", "CONFIRMED")
+        ]
+        assert (await execution.risk_view("acct")).ready is True
+    finally:
+        await client.aclose()
+
+
 class _ReadyProvider:
     async def check(self):
         return {"ready": True, "reasons": [], "account_id": "acct"}
@@ -432,3 +526,91 @@ async def test_legacy_app_without_state_still_uses_the_global_provider():
             await client.aclose()
     finally:
         health.configure_trading_readiness(None)
+
+
+@pytest.mark.asyncio
+async def test_command_list_and_detail_project_persisted_facts_with_account_isolation():
+    client, _, _ = await build_client()
+    try:
+        csrf = await login(client)
+        blocked = await client.post(
+            "/v1/trading/control",
+            json={
+                "command_id": "ctl-list-1",
+                "account_id": "acct",
+                "action": "BLOCK_NEW_RISK",
+                "reason": "operator maintenance",
+            },
+            headers={"x-csrf-token": csrf},
+        )
+        assert blocked.status_code == 202, blocked.text
+
+        listed = await client.get(
+            "/v1/commands",
+            params={"account_id": "acct", "limit": 10, "offset": 0},
+        )
+        assert listed.status_code == 200, listed.text
+        body = listed.json()
+        assert body["total"] == 1
+        assert body["limit"] == 10
+        assert body["offset"] == 0
+        assert body["has_more"] is False
+        item = body["items"][0]
+        assert item["command_id"] == "ctl-list-1"
+        assert item["action"] == "BLOCK_NEW_RISK"
+        assert item["actor"] == "owner"
+        assert item["reason"] == "operator maintenance"
+        assert isinstance(item["created_at_ms"], int) and item["created_at_ms"] > 0
+        assert isinstance(item["updated_at_ms"], int) and item["updated_at_ms"] > 0
+
+        detail = await client.get("/v1/commands/ctl-list-1", params={"account_id": "acct"})
+        assert detail.status_code == 200
+        assert detail.json()["reason"] == "operator maintenance"
+
+        other = await client.get(
+            "/v1/commands",
+            params={"account_id": "other-account", "limit": 10, "offset": 0},
+        )
+        assert other.status_code == 200
+        assert other.json()["items"] == []
+        assert other.json()["total"] == 0
+
+        missing = await client.get(
+            "/v1/commands/ctl-list-1", params={"account_id": "other-account"}
+        )
+        assert missing.status_code == 404
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_command_detail_maps_storage_failure_to_503_like_the_list():
+    service = make_service(FakeExchange(), clock=Clock())
+    await bootstrap(service)
+    app = create_trading_app(
+        trading_service=service,
+        sessions=MemorySessionStore(),
+        auth_settings=AuthSettings(
+            username="owner",
+            password_hash=hash_password(PASSWORD),
+            secure_cookie=False,
+            origin="http://testserver",
+            require_auth=True,
+        ),
+        readiness_provider=Runtime(service),
+    )
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        await login(client)
+
+        async def boom(*_args, **_kwargs):
+            raise RuntimeError("storage down")
+
+        service.command = boom
+        detail = await client.get("/v1/commands/any", params={"account_id": "acct"})
+        service.list_commands = boom
+        listed = await client.get("/v1/commands", params={"account_id": "acct"})
+
+    assert detail.status_code == 503, detail.text
+    assert detail.json()["detail"] == "Trading storage unavailable"
+    assert listed.status_code == 503, listed.text

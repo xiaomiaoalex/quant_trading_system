@@ -525,6 +525,7 @@ class HistoryJobCreateRequest(BaseModel):
     source: Literal["binance_vision"] = "binance_vision"
     market: Literal["spot"] = "spot"
     interval: Literal["1m"] = "1m"
+    # 兼容旧客户端字段；服务端忽略该值并从认证会话读取真实 actor。
     requested_by: str = "console_user"
 
 
@@ -1084,6 +1085,9 @@ class HealthCheckResponse(BaseModel):
     time: str = Field(default_factory=_utc_time)
     checks: Dict[str, ComponentHealth] = Field(default_factory=dict)
     dependencies: Optional[DependencyStatus] = None
+    # Stable machine-readable blockers. Liveness never carries reasons; a
+    # ready/trading 503 always does.
+    reasons: List[str] = Field(default_factory=list)
 
 
 # ==================== Monitor Models ====================

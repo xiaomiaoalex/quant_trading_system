@@ -34,6 +34,7 @@ interface Banner {
 export function ResearchBacktests() {
   const [searchParams, setSearchParams] = useSearchParams()
   const selectedRunId = searchParams.get('run_id')
+  const selectedDatasetId = searchParams.get('dataset_id')
   const [banner, setBanner] = useState<Banner | null>(null)
   const [retryingRunId, setRetryingRunId] = useState<string | null>(null)
 
@@ -50,28 +51,41 @@ export function ResearchBacktests() {
     setSearchParams(next, { replace: true })
   }
 
+  const selectDataset = (datasetId: string) => {
+    const next = new URLSearchParams(searchParams)
+    if (datasetId) next.set('dataset_id', datasetId)
+    else next.delete('dataset_id')
+    setSearchParams(next, { replace: true })
+  }
+
   const handleSubmit = async (request: ResearchBacktestCreateRequest) => {
     setBanner(null)
-    const run = await submitMutation.submit(request)
-    if (!run) {
-      setBanner({ kind: 'error', text: submitMutation.error ?? '提交事件回测失败' })
-      return
+    const outcome = await submitMutation.submit(request)
+    if (outcome.kind === 'confirmed') {
+      setBanner({ kind: 'success', text: `已提交事件回测：${outcome.value.run_id}` })
+      selectRun(outcome.value.run_id)
+    } else if (outcome.kind === 'unknown') {
+      setBanner({ kind: 'error', text: `${outcome.error}；请先刷新运行列表查询，不要重复提交。` })
+      void runsQuery.refetch()
+    } else {
+      setBanner({ kind: 'error', text: outcome.error })
     }
-    setBanner({ kind: 'success', text: `已提交事件回测：${run.run_id}` })
-    selectRun(run.run_id)
   }
 
   const handleRetry = async (runId: string) => {
     setBanner(null)
     setRetryingRunId(runId)
-    const run = await retryMutation.retry(runId)
+    const outcome = await retryMutation.retry(runId)
     setRetryingRunId(null)
-    if (!run) {
-      setBanner({ kind: 'error', text: retryMutation.error ?? '重试失败' })
-      return
+    if (outcome.kind === 'confirmed') {
+      setBanner({ kind: 'success', text: `已重新排队：${outcome.value.run_id}` })
+      selectRun(outcome.value.run_id)
+    } else if (outcome.kind === 'unknown') {
+      setBanner({ kind: 'error', text: `${outcome.error}；请先刷新运行列表查询，不要重复重试。` })
+      void runsQuery.refetch()
+    } else {
+      setBanner({ kind: 'error', text: outcome.error })
     }
-    setBanner({ kind: 'success', text: `已重新排队：${run.run_id}` })
-    selectRun(run.run_id)
   }
 
   return (
@@ -118,6 +132,8 @@ export function ResearchBacktests() {
             }
             isSubmitting={submitMutation.isPending}
             submitError={submitMutation.error}
+            datasetId={selectedDatasetId}
+            onDatasetChange={selectDataset}
             onSubmit={request => void handleSubmit(request)}
           />
 

@@ -282,6 +282,7 @@ export interface HistoryJobCreateRequest {
   source?: 'binance_vision'
   market?: 'spot'
   interval?: '1m'
+  /** 旧字段兼容；服务端忽略，身份取认证会话 request.state.actor。 */
   requested_by?: string
 }
 

@@ -1,4 +1,5 @@
 import { useState, useCallback } from 'react'
+import { Link } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { useReconcileReport, useDriftEvents, useTriggerReconciliation, useSSE } from '@/hooks'
 import { LoadingState, ErrorState, EmptyState, ConfirmDialog } from '@/components/ui'
@@ -48,7 +49,13 @@ export function Reconcile() {
 
   return (
     <div className="min-h-screen bg-gray-900">
-      <PageHeader title="Reconciliation">
+      <PageHeader title="对账详情">
+        <Link
+          to="/trading"
+          className="rounded-md bg-gray-800 px-3 py-1.5 text-sm font-medium text-gray-300 hover:bg-gray-700"
+        >
+          返回交易与资产
+        </Link>
         {isFetching && <span className="text-xs text-accent-3">Refreshing...</span>}
         <button
           onClick={() => setShowTriggerConfirm(true)}

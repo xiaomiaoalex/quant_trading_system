@@ -1,4 +1,5 @@
 import type { CommandReceipt, CommandRecord, OrderSnapshot } from '@/types'
+import type { TradingCommand } from '@/contracts/tradingCommands'
 
 export type StatusTone = 'neutral' | 'pending' | 'success' | 'danger' | 'warning'
 
@@ -15,7 +16,7 @@ export interface CommandDisplay {
  * cancelled only after a CANCELLED observation.
  */
 export function describeCommand(
-  command: CommandReceipt | CommandRecord | null | undefined,
+  command: CommandReceipt | CommandRecord | TradingCommand | null | undefined,
   order?: OrderSnapshot | null,
 ): CommandDisplay {
   if (!command) {

@@ -1513,3 +1513,426 @@
     `mypy` 对改动模块无错误。
 - 风险/遗留: 就绪率约 0.62，周期性完整对齐按契约仍会短暂收回就绪；外部中断时长取决于本地代理稳定性。
   `.env` 中的 `BINANCE_BACKUP_PROXY_URL=127.0.0.1:10808` 当前无进程监听，建议运维侧停用该备用项。
+
+### 2026-11-02 - 领养订单重建资金预约（Codex review P1）
+
+- 发现的问题: PR #121 上的 Codex 自动审查指出，`_adopt_venue_order` 只重建订单聚合、不重建 `state.holds`。
+  `available_balance` 只扣本地 hold，而快照余额是交易所总量（含 locked），于是被挂单占住的资金在本地回到可用；
+  `SpotRiskEngine._check_exposure` 也跳过无 hold 的开放买单，敞口限额同时漏算。REST 返回本系统命名空间内、
+  本地已丢失的开放订单时触发，可导致超买。
+- 根因: 当初为避免重复冻结而没有建 hold，但余额口径本就是总量，本地 hold 是唯一占用凭证；另 `adoptable()`
+  取 `average_price` 作参考价，未成交订单该值为 0，即使建 hold 也会算成 0。
+- 改动:
+  - `trader/trading/service.py`: 新增 `_restore_order_holds`，在快照应用后为每个缺 hold 的活动订单按剩余量重建：
+    买单 quote `remaining × price × (1 + fee_rate)`，卖单 base `remaining`；每笔真实成交仍由 `release_hold` 递减。
+    重建后调用 `book_ledger.mirror_account_holds` 同步 `UNALLOCATED`，使 account 层与分账本层报告同一占用。
+    参考价不可用时写 `ORDER_HOLD_UNRECONSTRUCTED` 阻断新增风险（不 fail-open），订单终态或剩余归零后自动消除。
+  - `trader/core/application/ports/__init__.py`: `BrokerOrder` 新增 `limit_price`（默认 0，向后兼容），
+    区分交易所限价与成交均价。
+  - `binance_spot_demo_broker.py` 解析响应 `price`；`spot_execution_adapter.py` 优先用限价、
+    无可靠限价时回退成交均价；`testing/fake_broker.py` 同步。
+  - 契约补 `docs/INTERFACE_CONTRACTS.md` 三条（预约重建口径、参考价来源、阻断与消除条件）。
+- 验证: 先禁用修复运行，4 个新增测试按预期失败；恢复后 `test_venue_order_adoption.py` 13 项通过。
+  已重放到 `feat/foundation-refactor`（Phase 6 完成态 `b4f37a1`）：分账本、服务与阶段 2 安全测试
+  79 项通过，P0 五件套加适配器 8 个文件 138 项通过。未运行 Postgres 集成测试（本机无 PG 实例）。
+- 风险/遗留: adopt 订单没有 book 归属，Phase 2 的 `BOOK_ATTRIBUTION_UNKNOWN` 会先整户阻断，
+  直到运维显式归属；两层保护叠加，本修复保证归属完成后预约仍然存在。
+
+## 2026-11-04 阶段 6：单栈收敛与持续沙箱（进行中）
+
+- 删除旧 HTTP 进程与旧执行栈：`trader/api/main.py`、旧 OMS/ExecutionBudget/OrderService、
+  `strategy_runner`/`oms_callback`/`account_state`/`account_stream_bridge`、旧 monitor/
+  reconciler/killswitch/broker/event/portfolio 服务，以及依赖旧 Runner 的 backtest/
+  candidate/deployment 写路径。所有删除前均复制到
+  `artifacts/foundation/phase6/deletion-backup/`；Git 基线 `c6fe450` 仍是权威恢复点。
+- `create_trading_app()` 成为唯一 HTTP 装配：认证、统一交易命令/查询、研究、历史、
+  data catalog、performance 读取、portfolio research、audit、chat、risk 配置/审计都在
+  Control 进程；新增 `trader/api/routes/control_views.py` 用统一账户聚合提供原只读/
+  安全视图。旧策略生命周期写入口返回 410 `LEGACY_STRATEGY_LIFECYCLE_RETIRED`，
+  reconciler 手动触发返回 503 `RECONCILIATION_IS_EXECUTION_OWNED`，replay 返回 410。
+- `/v1/trading/metrics` 增加 execution/ledger/event 计数与身份摘要、按命令发送结果、
+  重复发送命令列表、私有 WS 覆盖证明摘要与当前策略/预热状态；观察脚本改为密码文件 +
+  逐样本 JSONL（墙钟/单调时间、健康 reasons、unresolved、覆盖、转换 marker）。
+- 新增 `scripts/sandbox_supervisor.py`：任务自有 Compose 项目、动态空闲端口、持续
+  off-host 备份+恢复 DR 证据、执行前首次 DR 门禁、资金显式划拨、窗口判定与
+  `window_aborted` 语义。
+- 修复 Demo 真实账户中的 `EXPIRED_IN_MATCH` 终态映射：恢复回填不再因未知终态崩溃。
+- 验证（工程师侧）：全量 `trader/tests` 3286 passed / 57 skipped（未带 PG DSN 时仅
+  phase3/4/5 PG 用例按设计要求 DSN）；带 DSN 的 CI PostgreSQL 清单 106 passed、0 skipped；
+  P0 99 passed；前端 typecheck/tests(156)/build 通过。
+- 待完成：独立测试员与全新只读审核；随后在冻结源码上运行真实 >=24h Demo 沙箱窗口。
+
+## 2026-11-16 Release 扫描门禁修复（Release 43727736396）
+
+- 诊断:
+  - Release 43727736396 的 Trivy 步骤 exit 1，PR 未上传 SARIF，实际 findings 在日志里不可见。
+  - 用同版 Trivy 0.70.0 复现父代理构建的 `qts-runtime:preview-b638de29c034`：52 个 finding
+    （debian 5 + python-pkg 47），0 个 secret finding，不是工具故障。
+  - HIGH：`apt`/`libapt-pkg7.0` 3.0.3→3.0.4（CVE-2026-109518）、`zlib1g`→deb13u1
+    （CVE-2026-85091、CVE-2026-76844）、`aiohttp` 3.11.16→3.14.5（CVE-2025-69223、
+    CVE-2026-111064、CVE-2026-111066、CVE-2026-123817、CVE-2026-69244）。
+  - MEDIUM（同样可修复、同样会触发门禁）：`pip` 25.0.1（CVE-2025-8869、CVE-2026-13346、
+    CVE-2026-3219、CVE-2026-6357、CVE-2026-8643）与 `aiohttp` 中危项。
+  - 门禁语义澄清：trivy-action v0.36.0 在 SARIF 模式下丢弃 severity 输入
+    （其 entrypoint.sh 中 `unset TRIVY_SEVERITY`），实际门禁对所有可修复严重度生效，
+    比文档写的 CRITICAL,HIGH 更严。本次不削弱该行为（保持更严），而是把可修复项全部修掉。
+- 改动:
+  - `Dockerfile`：基础镜像 `python:3.12-slim` 换到 2026-11-16 digest
+    `sha256:5e2bdb1b…`（apt 3.0.4）；新增 `zlib1g` 定向升级（`--only-upgrade`，基础镜像
+    快照 2026-11-04 早于 trixie-security 的 deb13u1）；构建期 pip 固定 26.3，安装完成后
+    卸载 pip，运行时镜像不再携带包管理器（pip 26.x 自带 `pip/_vendor/bom.cdx.json`，
+    Trivy 会把其中的 setuptools 70.3.0 当作已安装包并报 CVE-2025-47273 HIGH）。
+  - 依赖锁：`aiohttp` 3.11.16→3.14.5（runtime / CI / Windows CI 三份 uv 哈希锁 +
+    requirements + pyproject 同步）；其余依赖的版本与哈希逐项比对无变化。
+  - `.github/workflows/release-build.yml`：门禁步骤加 `id: scan-gate`；失败时用
+    `scripts/summarize_trivy_sarif.py` 打印 SARIF 明细；新增 `always()` 上传 SARIF+SBOM 的
+    `release-scan-evidence` artifact；门禁参数（severity / exit-code / ignore-unfixed）未变，
+    未引入任何 ignore 文件。
+  - 新增 `scripts/summarize_trivy_sarif.py` 与 `trader/tests/test_cicd_scan_gate_diagnostics.py`
+    （已登记进 `ci/test_manifest.json` offline 组）。
+- 验证:
+  - 同版 Trivy 0.70.0 复扫修复后镜像：两种严重度口径均为 0 finding、0 secret，
+    门禁等价退出码 0（`trivy-final-all.json` / `trivy-final-ch.json`）。
+  - 镜像内版本核对：apt 3.0.4、zlib1g deb13u1、aiohttp 3.14.5、pip 已移除、python 3.12.16。
+  - 隔离 venv 按 Windows CI 哈希锁安装 aiohttp 3.14.5：P0 99 项、定向 161 项
+    （aiohttp 适配与既有 CI 断言）全绿；black / isort 通过；release-build.yml YAML 可解析。
+  - 原始证据：`artifacts/branch-preview-20261112/engineer-scan-20261115/`。
+- 风险/遗留:
+  - `zlib1g` 定向升级依赖当前 trixie-security 仓库内容（基础镜像快照早于该安全更新）；
+    构建后扫描仍是最终把关。
+  - 运行时镜像不再含 pip：任何依赖变更都必须重建镜像。
+  - Trivy 仍为 0.70.0（action 默认），官方已有 0.76.2；本次不做工具升级（避免连带语义
+    变化），建议单独评审后再升。
+  - 未执行：GitHub Actions 端到端验证（需父代理推送后由 CI 跑 Release）、offline 组全量
+    本地运行、Postgres 组。
+
+## 2026-11-16 Release 扫描门禁修复：父代理核验发现的两个阻断
+
+- 阻断 1（诊断步骤在真正失败时被跳过）:
+  - 原条件 `if: steps.scan-gate.outcome == 'failure'` 缺少显式状态函数。GitHub Actions 对
+    未写状态函数的 step 级 `if` 注入隐含 `success()`，门禁失败后 job 状态为 failure，
+    该步骤会被跳过——恰好在最需要打印明细时失效。
+  - 改为 `if: failure() && steps.scan-gate.outcome == 'failure'`（官方文档
+    “failure() with conditions”）。
+  - 测试改为建模 Actions 状态函数语义（`always()/failure()/success()/cancelled()` 与隐含
+    `success()`），不再把某一条字面表达式当成契约；同时保留“门禁通过时不打印”的反向断言。
+- 阻断 2（摘要脚本对损坏报告不 fail-closed）:
+  - 原实现对 `{}`、`{"runs": null}`、`{"runs":[{}]}` 打印 “No findings” 并 exit 0；对
+    `{"runs":[{"results":"invalid"}]}` 抛 AttributeError 并 exit 1（冒充 finding）。
+  - 现在校验最小 Trivy SARIF 结构（顶层对象、`runs` 数组、每个 run 的 `results` 数组、
+    记录为对象；可选字段类型错误也报错），任何读取/解码/结构错误一律 exit 2 且不打印
+    traceback；`{"runs":[{"results":[]}]}` 仍是 exit 0。
+- 未执行: GitHub Actions 端到端验证（仍需父代理提交后由 CI 跑）；摘要脚本的
+  `--fail-on` 默认值仍为 HIGH，与门禁实际口径的差异属于非阻断观察项，不在此轮修改。
+
+## 2026-11-22 真实只读管理工作台基础实现（进行中）
+
+- 新增六域导航与只读页面：运行总览、策略、交易与资产、数据管理、研究与回测、风险控制；
+  旧可工作路由保留到后续迁移阶段，退休策略生命周期按钮和深链接暗调用已移除。
+- 新增认证只读端点 `GET /v1/console/runtime-facts`，只读取 Execution 已发布的租约保护状态；
+  Execution 发布策略/风险安全摘要但不回传原始配置、环境或凭据。
+- 基础验证：后端相关 API/runtime 与 worker assembly 通过；前端 typecheck、定向 Vitest、
+  全量 Vitest 与 build 通过；Ruff check/format 通过。前端 `test:coverage` 因本地缺少
+  `@vitest/coverage-v8` 未能运行，不作为通过证据。
+- 因未修改订单 CAS、成交去重、租约续期或账本持久化行为，本阶段未新增隔离 PostgreSQL 行为测试；
+  已运行根指令 P0 回归。
+
+## 2026-11-23 父级核验后的限定修复
+
+- 运行事实契约改为“有效租约独立校验”：Control 只读 lease reader 比对 owner/token，不使用
+  renew 作为查询；未来观察、超时观察、租约缺失/失效/切换均为 unknown/stale。
+- 部署用途和执行环境只从 Execution 已发布事实读取；Control 的 release/BINANCE_ENV 不再
+  冒充执行环境，缺证据为 UNKNOWN。
+- 策略配置摘要改在 worker 装配边界捕获规范化配置与源码身份，不再哈希 plugin 可变对象；
+  无法证明时保持 unknown。
+- 资产页分离本地账本、外部冻结、交易所余额观察与未解释差异；新增 Zod 边界校验和刷新失败提示。
+- 按现有 lockfile 恢复已声明的 `@vitest/coverage-v8`，未改 package/lockfile/门槛；最终
+  typecheck、lint、coverage 与 build 证据写入阶段 artifacts。
+- 根开发日志继续作为唯一历史文件；先前误建的 `docs/DEVELOPMENT_LOG.md` 已并入此处并删除。
+
+
+## 2026-11-29 数据—研究闭环：身份与采集边界起步
+
+- 历史导入 `POST /v1/data/history/jobs` 不再信任 payload 的 `requested_by`；审计身份统一取
+  `SessionMiddleware` 写入的 `request.state.actor`，旧字段仅为兼容并忽略。未认证 401、
+  CSRF 失败 403 在 route 之前短路，不调用提交服务，因此没有任务/数据集副作用。
+- 采集表单明确只提交 Binance Vision / Spot / 1m，并在本地按 UTC 拒绝当前月和未来月；
+  不开放后端不支持的市场、周期或币对。前端不再发送伪造身份字段。
+- 契约文档同步说明 actor 来源、401/403 无副作用与旧字段兼容语义；测试清单未新增文件，
+  `verify_test_manifest` 通过。
+- Research Data 页面支持 `dataset_id` / `run_id` 深链接恢复、目录选择、任务到研究版本的
+  真实 ID 跳转；Research Backtests 页面从 `dataset_id` 恢复选择，报告增加冻结输入区块。
+  一级 `数据管理` / `研究与回测` 入口接入同一目录、选择与深链接状态；运行详情 404/网络错误
+  显示为错误态而非“未选择”，运行失败可显式重试且冻结输入不变。
+- 当前仅完成第一批 TDD 红绿；完整数据—研究旅程、独立测试与 fresh reviewer 尚未开始。
+- 当前验证：Ruff check/format 3 个受影响 Python 文件通过；前端 typecheck 与 lint（0 errors /
+  7 既有 warnings）通过；58 个定向前端测试、18 个历史 API 测试通过。
+
+
+## 2026-11-29 数据—研究闭环：独立测试 F1/F2 修复
+
+- 测试员先冻结 DATA-01..DATA-10 反例，再独立复算候选 19 文件 digest；首轮结论 FAIL：
+  DATA-RESEARCH-F1（`/research` 运行详情错误被显示为“未选择”）与 DATA-RESEARCH-F2
+  （双击“下载”产生重复写意图）。其他要求通过；隔离 PG 因无新持久化行为标注为不适用。
+- F1 修复：`ConsoleResearch` 与 `/research/backtests` 一样区分未选择/加载中/详情失败/缓存过期；
+  404、网络与契约错误不再回落成空选择。
+- F2 修复：`HistoryDataPanel` 以稳定意图键（月份+币对集合）+短时间窗口和显式提交锁阻止
+  快速重复点击，在 mutation 状态渲染前也只产生一组写意图。
+- 修复后候选清单 `candidate-manifest-round2.json`，最终 digest 以最终冻结清单为准（artifacts/quant-console/20261128/phase-data-research/candidate-manifest-*.json）；已交同一测试员
+  做限定复验，保留原 finding_id 和 attempt 历史。
+
+
+
+## 2026-11-29 数据—研究闭环：fresh reviewer 首轮修复
+
+- fresh reviewer 首轮 NOT PASS：R-01 历史数据集发布状态未独立展示；R-02 列表截断未标注；
+  R-03 ConsoleResearch 运行错误分型缺永久回归测试；R-04 证据叙述与最终字节不一致；
+  R-05 round2 报告缺作者/执行者/分析者；R-06 接口契约表漏 research_dataset_id。
+- 已补任务/数据集列表上限标注、数据集 status 列、ConsoleResearch 404/网络/无选择永久测试；
+  契约表补齐 `research_dataset_id`；round2 报告修正文件变化数并补归因；开发日志不再写会
+  自指失效的具体 digest，改为指向最终冻结清单。所有 finding 保留 attempt 1 待复验。
+
+
+## 2026-11-29 父级最终复核 round1 退回
+
+- 父级 NOT_ACCEPTED，稳定 finding DATA-PARENT-01..04：最终源清单漏掉 useHistoryData.ts 且混入
+  artifacts 证据；数据版本双状态可能提交错误版本；未知写结果被误报失败并可解锁重复写；最终
+  全量 coverage/build、ledger 终态与 reviewer 报告落盘未闭合。
+- 父级发现不计作一次独立修复复验；保留既有 finding 与 attempt。新父项从 attempt 1 开始。
+- 已生成父轮基线完整源清单 parent-round1-baseline-source-manifest.json（20 文件），并创建
+  独立测试员先复现 P2/P3 与证据缺口，工程师随后按 v3 单写者限定修复。
+
+
+## 2026-11-29 父级 round1 退回后的限定修复
+
+- 完成 DATA-PARENT-02：目录选择、表单下拉与 URL query 统一为单一选择来源；下拉选择立即回写
+  Router，刷新恢复一致，提交请求 dataset_ids 与用户选择一致。
+- 完成 DATA-PARENT-03：写操作 hook 返回 confirmed/failed/unknown 三类结果；网络响应丢失显示
+  “结果未知（未确认）”与查询恢复入口，不自动重复写；覆盖 history create/retry 和 research
+  submit/retry，双币对部分成功分别展示已确认/未知。
+- 独立测试员父轮反例 7/7 已转正；最终全量 coverage 31 文件/229 测试通过，build 通过。
+- 源清单与证据清单分离：final-source-manifest.json 仅含 22 个真实源/文档差异，
+  final-evidence-manifest.json 单列 20 份证据（handoff 为避免自指不纳入 evidence digest）；排除 tsbuildinfo、父状态与 artifacts 源码混入。
+- reviewer 二轮完整报告与短复验已落盘；ledger 保留所有 attempt 并更新 R-01..R-06 真实终态。
+
+## 2026-11-29 父级 round1 测试员复验后再修
+
+- 测试员限定复验确认 P2/P3 与 coverage/build 通过，但发现 P1/P4 证据未闭合，以及 history retry
+  的 WriteOutcome 未被消费。已修 handleRetry，unknown 时显示查询恢复并 refetch；临时反例转为
+  `parentRound1HistoryRetry.independent.test.tsx` 永久回归。
+- 最终源清单纳入 3 个 parentRound1 永久反例，证据清单单列复验报告与最终 coverage/build 日志；
+  phase-final-handoff 与 ledger 已按最终字节重做并收口。
+
+## 2026-11-30 父级 round2 限定修复
+
+- DATA-PARENT-03 attempt 2：HTTP_504 明确归为结果未知，不因 HTTP 前缀误判为确定失败；
+  四个写入口（history create/retry、research create/retry）一致处理。
+- 双币对批次保留每项 confirmed/unknown/failed 事实：后续 ETH 明确拒绝不再清空 BTC 的已确认或
+  未知提示，且不引导整批重复提交。父级 6 个反例已转为永久测试。
+- DATA-PARENT-04 attempt 2：不再在审核后追加受审源段落；本轮先完成所有源码/开发日志，再冻结
+  源清单，测试与 fresh reviewer 绑定同一源摘要；证据增量另列，不改写旧报告摘要。
+
+## 2026-11-30 父级 round3 根因修复
+
+- DATA-PARENT-03 attempt 3：写入错误分类改为默认 unknown 的共用纯分类器；只有契约已核验且
+  在写副作用前返回的 HTTP_400/401/403/404/409/422 判 failed。HTTP_500/502/503/504、429、
+  网络错误、非 APIError、格式异常和未知码均保留 unknown。
+- history/research 四个写入 hook 共用同一分类器；父级 16 例与白名单/未知码契约矩阵已转永久测试。
+- 本轮先定稿源码与开发日志，再冻结源清单；测试员与 fresh reviewer 均绑定同一源摘要。
+
+## 2026-12-01 风险—命令闭环阶段实现
+
+- 后端新增 `GET /v1/commands` 账户隔离列表与增强详情投影：只读取既有 durable `commands`、
+  `control.requests` 与 `events`；时间/原因/actor/父子关联来自持久事实，缺失时间为 null，
+  不新增表或事件总线。列表 `limit 1..200`、`offset`、`has_more`，已知时间倒序、同时间按
+  command_id 升序；`CANCEL_ALL` 投影 children 的逐子状态。
+- `POST /v1/trading/control` 增加持久 `reason` 输入（BLOCK/RESUME）；RESOLVE 仍只接受真实
+  code 与结构化 evidence。认证、CSRF、租约、策略准入不变。
+- 前端风险页新增命令工作台：BLOCK/RESUME/CANCEL_ALL/RECONNECT 确认框写清实际效果，
+  stable command_id、防双击、无自动写重试；未知响应保留原 ID 并禁止新意图，查询同一命令。
+  命令受理状态与订单/风险效果分列，CANCEL_ALL 逐子显示 partial/unknown；RESOLVE 只列风险事实
+  中真实可人工解除的 code，BALANCE_MISMATCH 提交精确差异证据，不提供任意 JSON 解锁。
+- 命令详情写入 URL `?command_id=`，刷新/重登可从账户列表恢复；404、网络错误、DTO 错误与
+  无数据分别显示。Execution facts 不可用时仍可使用 Control health 的 account 发起 BLOCK/撤单。
+- 查看/契约/架构文档同步：`GET /v1/commands`、投影字段、原因/时间/父子语义，以及
+  “命令状态不等于效果事实”的前端边界。
+- 验证：前端 typecheck、lint（0 errors/7 existing warnings）、coverage 35 files/278 tests、
+  build 均通过；后端风险/命令/共享交易相关 173 tests、P0 99 tests、Ruff check/format 通过。
+  无新增持久化行为，隔离 PG 标 N/A；真实浏览器/服务器预览/Demo/Live 与真实账户操作未执行。
+
+
+## 2026-12-06 预览换版双实例残留根因与防复发门禁
+
+- 背景：用户在 `my-server` 上发现 `qts-branch-preview`（11-12，commit 8f1d76ab）与
+  `qts-preview-b638de2`（11-15，commit b638de29）两套 QTS preview 同时 healthy 运行
+  两周，要求查清为什么部署新实例时旧实例没被删除并防止复发。
+- 根因（证据来自服务器部署目录与脚本）：两次部署是彼此独立的一次性任务，各自用
+  独立 Compose project、目录、端口（18080/18085 与 18081/18086）和独立数据卷；
+  11-15 的 `server_preview.py` 在 prepare 时记录 `existing-before.json`，在 verify 时
+  断言 `existing_changes` 为空，即把"既有容器完全不变"作为验收条件，结构上不可能
+  停止旧实例。`deploy/compose.preview.yml` 与 `BRANCH_PREVIEW_RUNBOOK.md` 只规定
+  单一预览 project 的启动/停止，没有"换版前先退休旧实例"的步骤。11-14 的
+  `qts-preview-2f5a3d5` 因 build reset 未生效被 `BLOCKED_BEFORE_START`，未启动，
+  与本次残留无关。
+- 决策：同一主机同一时刻只允许一个 running 的预览 project；换版前先 `stop` 旧实例
+  （保留卷，禁止 `down -v`），再运行 fail-closed 独占门禁，门禁失败不得 `up`。
+- 改动：
+  - 新增 `scripts/preview_supersede.py`：识别 `qts-preview*`/`qts-branch-preview*`
+    Compose project，报告 `STALE_PREVIEW_PROJECT` 与 `PREVIEW_PROJECT_UNKNOWN`；
+    Hermes/server-egress 等非预览 project 与无标签 sidecar 不在范围内。
+  - 新增 `trader/tests/test_cicd_preview_supersede.py`（12 项，含 docker ps 的
+    "Up 3 weeks (healthy)" 状态文本回归），登记到 `ci/test_manifest.json` 的 offline 组。
+  - `docs/BRANCH_PREVIEW_RUNBOOK.md` 新增 6.1 节与相关文件表条目。
+- 验证：
+  - TDD 红灯：`ModuleNotFoundError: scripts.preview_supersede` 先失败，再实现至绿。
+  - `python -m pytest -q trader/tests/test_cicd_preview_supersede.py` -> 12 passed。
+  - `python -m pytest -q trader/tests/test_cicd_preview_env.py trader/tests/test_cicd_preview_stack_gate.py trader/tests/test_cicd_preview_supersede.py` -> 31 passed。
+  - 对服务器实时容器清单求值 -> `['STALE_PREVIEW_PROJECT:qts-branch-preview', 'STALE_PREVIEW_PROJECT:qts-preview-b638de2']`，门禁正确复现事故。
+- 风险/遗留：本次只交付门禁与文档，未停止服务器上任何已有容器（停旧实例属于对外变更，
+  需用户明确授权）。后续每次预览换版必须把门禁输出作为证据留档；现有两套残留仍待处理。
+- 关联文档：`docs/BRANCH_PREVIEW_RUNBOOK.md`、`ci/test_manifest.json`
+
+## 2026-12-07 停止残留预览并接入启动前独占门禁
+
+- 背景：用户授权停止服务器上残留的 `qts-branch-preview`，并批准把独占门禁接入部署流程。
+- 改动：
+  - 在 `my-server` 执行 `docker compose -p qts-branch-preview stop`，6 个容器全部 `Exited`，
+    端口 18080 关闭，卷与容器保留（未 `down -v`）；`qts-preview-b638de2` 6 个容器仍 healthy，
+    18081 返回 200。
+  - `scripts/validate_preview_env.py` 新增 `--check-supersede`：从 env 读取
+    `QTS_PREVIEW_COMPOSE_PROJECT`，调用 `scripts.preview_supersede.collect_containers` 检查
+    Docker 上是否仍有其它 running 的预览 project，发现即报 `STALE_PREVIEW_PROJECT` 并非零退出；
+    Docker 采集失败 fail-closed。
+  - 手册 6.1 节把 `--check-supersede` 列为每次启动前必跑的强制前置条件。
+- 验证：
+  - `python -m pytest -q trader/tests/test_cicd_preview_supersede.py trader/tests/test_cicd_preview_env.py trader/tests/test_cicd_preview_stack_gate.py` -> 33 passed。
+  - 停止后对服务器实时容器清单运行门禁 -> `[]`（转绿）。
+  - 端到端：用示例 env（目标 `qts-branch-preview`）对停止后的真实容器快照校验 ->
+    `['STALE_PREVIEW_PROJECT:qts-preview-b638de2']`，门禁能正确拦截"旧实例未停就启新"。
+- 风险/遗留：服务器上的一次性脚本 `/home/alex/qts-preview-b638de2/server_preview.py` 仍是旧副本，
+  未同步本地改动；后续新部署应从仓库最新代码生成该脚本或直接使用 `--check-supersede`。
+- 关联文档：`docs/BRANCH_PREVIEW_RUNBOOK.md`
+
+## 2026-12-09 风险—命令闭环独立测试 round 1 修复
+
+- 独立测试员（原会话 720afa72，未新建）报告 FAIL，finding：
+  RC-01 父子关联用命令名前缀伪造（High）；RC-02 CANCEL_ALL/RECONNECT 的 reason 被静默丢弃
+  （Medium）；RC-03 命令详情存储故障返回 500 而列表返回 503（Low）；RC-04 候选清单未覆盖
+  工作区全部 tracked/untracked 改动（Medium）；RC-05 摘要算法描述与 Ruff 证据口径不成立
+  （Medium）。
+- 修复：
+  - RC-01：`_command_projection` 只在父命令为 `CONTROL + CANCEL_ALL` 时收集子命令，子命令必须
+    `kind=CANCEL` 且 `command_id == "{parent}:{child.cl_ord_id}"`；`parent_command_id` 用同一
+    规则反推。任意命令名（含客户端可控的 PLACE id）不再被当成子撤单。
+  - RC-02：所有控制动作的 `reason` 都写入 `control.requests[...]["reason"]` 并参与命令幂等
+    payload；同一 command_id 携带不同 reason 为冲突，不再静默丢弃。契约文档同步为五类动作。
+  - RC-03：`GET /v1/commands/{command_id}` 包 `try/except _handle(...)`，与列表一致返回 503。
+  - 前端确认框新增账户、执行可达性（来自 `/health/trading`）和“提交只代表 Control 受理，
+    是否生效以风险/订单/对账事实为准”，不把受理当执行效果。
+  - RC-04：新增 `workspace-inventory.json`，覆盖当前工作区 33 项改动：18 个候选源、8 个 base
+    之后的分支工作流提交文件、5 个并行预览换版任务文件、2 个生成/运维文件；无未分类项。
+    源清单 `excluded` 显式列出并行任务与生成物并附原因。
+  - RC-05：源/证据清单的 `algorithm` 改为“按清单列出顺序（ASCII 序数排序，Python sorted()）”，
+    并新增 `verify_manifests.py` 复算；Ruff 证据拆分为 candidate 与 repo 两份日志。
+- 验证（修复后）：
+  - 测试员独立后端反例套件 24/24 通过；测试员前端契约用例 8/8 通过；存储故障探针
+    详情/列表均 503。
+  - 后端定向 5 套件 exit 0；P0 99 项 exit 0；`verify_test_manifest.py` ok，249 文件；
+    候选 4 个 Python 文件 Ruff check/format exit 0。
+  - 前端 typecheck exit 0；lint 0 errors/7 existing warnings；coverage 35 files/279 tests；
+    build exit 0。
+  - 仓库级 Ruff（范围限定，不计入候选通过）：`ruff check --select I trader/` 仍因既有
+    `trader/tests/test_venue_order_adoption.py:3 I001` exit 1；`ruff format --check trader/ scripts/`
+    有 14 个文件待重排（12 个既有脚本 + 2 个并行预览任务文件），候选 18 文件均不在其中。
+  - 无新增持久化行为，隔离 PG N/A；真实浏览器、服务器预览、Demo/Live 与真实账户操作未执行。
+
+## 2026-12-09 风险—命令闭环独立测试 round 2 残留修复
+
+- 独立测试员 round 2 总体 PASS（RISK-01..10 候选范围内），新增 2 个 Low：
+  RC-06 children 只校验 ID 形状、未校验受理时捕获集；RC-07 证据口径（覆盖率 278/279、
+  代跑日志缺退出码、旧 manifest-check 日志未在证据清单）。
+- 修复：
+  - RC-06：children 与 parent_command_id 追加 `cl_ord_id ∈ control.requests[parent]["active_orders"]`
+    捕获集校验；受理后新单或单独 cancel 复制 `{parent}:{cl_ord_id}` 形状不再被当成子命令。
+    契约文档同步该规则。
+  - RC-07：新增 `EVIDENCE_INDEX.md`，明确最终/修复前日志口径；最终覆盖率为 35 files/279 tests
+    （修复前基线 278）；重跑代跑独立套件并追加 `EXIT_CODE=0`；旧 manifest-check 日志标注为
+    已废弃、不入证据清单，统一使用 `verify_manifests.py`。
+- 验证（最终字节）：
+  - 测试员残留用例 `test_round2_residual.py` 2/2 通过；其 24 项独立套件 24/24 通过。
+  - 后端定向 5 套件 178 项 exit 0；P0 99 项 exit 0；verify_test_manifest ok，249 文件；
+    候选 4 个 Python 文件 Ruff check/format exit 0。
+  - 前端 typecheck exit 0；lint 0 errors/7 existing warnings；coverage 35 files/279 tests；
+    build exit 0。
+  - 仓库级 Ruff 仍为既有/并行任务问题：check 仅 `trader/tests/test_venue_order_adoption.py:3 I001`；
+    format 14 个既有脚本或并行预览任务文件待重排，候选 18 文件不在其中。
+  - 无新增持久化行为，隔离 PG N/A；真实浏览器、服务器预览、Demo/Live 与真实账户操作未执行。
+
+## 2026-12-09 风险—命令闭环 fresh reviewer round 1 修复（round 3）
+
+- fresh reviewer round 1 总体 FAIL：RV-01（high，阻断）带 `reason` 的控制命令在
+  Control/Execution 分离拓扑下，Execution `resume_queued` 未重建 reason/code/evidence，
+  幂等哈希冲突，命令永久 `QUEUED` 且中断 drain；RV-02..RV-08 为 low/info。
+- 修复：
+  - RV-01：`resume_queued` 从持久 `control.requests[command_id].reason` 重建控制命令幂等身份；
+    新增 service 级与 HTTP 级 split 拓扑用例（BLOCK→RESUME、带 reason 的 CANCEL_ALL、
+    drain 继续处理后续命令）。契约与架构文档同步。
+  - RV-02：父 `command_id` 含 `:` 时按完整 `:{cl_ord_id}` 后缀精确匹配，父/子关联保持对称。
+  - RV-03：证据清单纳入测试员冻结测试源、`COUNTEREXAMPLE_MATRIX.md` 与 round2b/round2c
+    原始日志；逐轮报告类文件按 SHA 单独追溯。
+  - RV-04：前端契约用例从冻结文件复制执行，日志记录冻结源 SHA、执行副本 SHA、
+    `BYTES_IDENTICAL=yes` 与退出码，执行后删除副本。
+  - RV-05：`workspace-inventory.json` 将 `git_status` 拆为 `diff_vs_base_status` 与
+    `working_tree_status`，summary 分列 26 个工作树条目、8 个 base 后提交、1 个两者兼有。
+    并发出现的 `docs/FOUNDATION_AGENT_WORKFLOW.md` 工作流权限说明未提交修改已单独披露，
+    不属于本阶段候选。
+  - RV-06：措辞改为“无新增表/迁移；reason 复用既有 `control.requests` JSON 字段，
+    旧快照缺键投影为 `null`”；隔离 PG 仍 N/A。
+  - RV-07：RESOLVE 增加确认框（账户、执行可达性、证据原样持久化/展示警告），确认前不提交。
+  - RV-08：页头按钮改名为“刷新风险事实”，与实际刷新范围一致。
+- 验证（最终字节）：
+  - 后端 5 文件门禁 90 项 exit 0（上一轮同一套件 86 + 4 个 RV 用例）；P0 99 项 exit 0；
+    `verify_test_manifest.py` ok，249 文件；候选 4 个 Python 文件 Ruff check/format exit 0。
+  - 前端 typecheck exit 0；lint 0 errors/7 existing warnings；coverage 35 files/279 tests；
+    build exit 0；冻结契约用例 16/16 通过（冻结字节与执行副本 SHA 相同）。
+  - G7 `assert_guard.py` ok=true，0 删除、71 新增、0 findings。
+  - 仓库级 Ruff：check 仅既有 `trader/tests/test_venue_order_adoption.py:3 I001`；
+    format 14 个既有脚本或并行预览任务文件待重排，候选 18 文件不在其中。
+  - 最终源摘要 `0383f595…9115`（18 文件）；证据摘要 `5cfa442b…0010`（32 文件）；
+    `verify_manifests.py` ok=true。
+  - 无新增表/迁移，隔离 PG N/A；真实浏览器、服务器预览、Demo/Live 与真实账户操作未执行。
+
+## 2026-12-10 第四阶段：迁移与收尾（本地实现与验证）
+
+- 路由迁移：新增 `Frontend/src/routes/`（规则表、LegacyRedirect、NotFoundPage、barrel）。
+  六域权威入口不变；`/monitor→/overview`、`/research/data→/data`、
+  `/research/backtests→/research`、`/backtests→/research`、`/reports→/research`、
+  `/portfolio-allocation→/strategies`、`/portfolio-autopilot→/strategies`、
+  `/replay→/trading`；`/orders`、`/reconcile`、`/crypto-risk`、`/chat`、`/audit`
+  保留为域内详情。转向逐条声明 preserveQuery 与 keepHash，未知路径落到六域恢复页。
+  迁移表：`Frontend/frontend_docs/ROUTE_MIGRATION.md`。
+- 退休写客户端清理：删除策略生命周期（load/start/stop/pause/resume/unload/force-resume）、
+  参数写入、replay、未挂载的 backtests/candidates/autopilot、allocation upsert 与旧
+  Monitor 告警/等级写客户端；删除对应 hooks、组件、页面与 barrel 导出。
+  调用搜索：`artifacts/.../raw/retired-callers-search.txt`（30 个模式无匹配）。
+- 六域运维详情：`OpsDetailsPanel` 展示 Control 发布身份/健康/阻断原因、Execution
+  owner/lease/观察年龄与新鲜度门禁；交易页链接订单、对账与命令事实；风险页链接加密风险
+  详情；研究页链接数据、AI 建议与 AI 审计（标注“非交易审计”）。
+- 深链接：`/data` 支持 `dataset_id`/`job_id`（不在最近 100 条时显式说明）；`/research`
+  支持 `dataset_id`/`run_id`；`/risk` 支持 `command_id`；`/orders` 支持
+  `cl_ord_id`/`account_id`。迁移说明放在 `location.state`，刷新后目标页仍可独立访问。
+- 浏览器检查发现并修复：合法 `/health/trading` 503 被拦截器转成通用错误，页面丢失
+  reasons。`readTradingHealth` 改用 `validateStatus` 接受 200/503 并按同一 Zod 解析；
+  401/网络/错误 DTO 仍拒绝。新增 hook 测试。
+- 验证（本地）：前端 typecheck exit 0；lint 0 errors/4 warnings；测试 39 文件/303 tests
+  exit 0；coverage 39 文件/303 tests exit 0；build exit 0（构建后已恢复并行
+  `Frontend/tsconfig.tsbuildinfo` 原字节）。后端未改；相关套件 76 tests exit 0，P0 99
+  tests exit 0，0 skip。真实浏览器桌面/窄屏 iframe/键盘/深链刷新/401/503/错误 DTO/
+  过期/未知均有 DOM 证据；截图与物理窄屏窗口因宿主未绘制/未生效如实保留未完成。
+- 审核修复（round 1 fail 后）：`research.test.ts` 恢复 `GET /v1/allocations` 调用形状
+  行为测试并保留退休方法运行时守护（断言 5→5，全量 70→134，无净下降）；
+  `ROUTE_MIGRATION.md` 拆分 `POST /v1/killswitch`（已挂载但映射持久命令）与未挂载写端点；
+  `retiredClients` 增加 `@/pages` 运行时导出检查；退休调用搜索扩到 65 个模式并分类残留。
+  重新冻结后测试员 round 2 与全量门禁均通过（303 tests）。
+- 未执行：服务器预览、Demo/Live、真实账户、真实网络采集、真实 PG 历史导入。
+  本地 fixture 为真实 Control app 工厂 + 内存存储 + fake exchange，不是服务器验收。

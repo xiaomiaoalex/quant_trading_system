@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
 import { PageHeader } from '@/components/layout'
 import { ConfirmDialog, EmptyState, ErrorState, LoadingState } from '@/components/ui'
 import { formatAPIError } from '@/api/client'
@@ -22,7 +23,11 @@ function newCommandId(prefix: string): string {
 }
 
 export function Orders() {
-  const [accountId, setAccountId] = useState('binance_spot')
+  const [searchParams] = useSearchParams()
+  const selectedOrderId = searchParams.get('cl_ord_id')
+  const [accountId, setAccountId] = useState(
+    () => searchParams.get('account_id') ?? 'binance_spot',
+  )
   const [pending, setPending] = useState<{ clOrdId: string; commandId: string } | null>(null)
   const [confirming, setConfirming] = useState<string | null>(null)
 
@@ -60,7 +65,13 @@ export function Orders() {
 
   return (
     <div className="min-h-screen bg-gray-900">
-      <PageHeader title="Orders">
+      <PageHeader title="订单与撤单">
+        <Link
+          to="/trading"
+          className="rounded-md bg-gray-800 px-3 py-1.5 text-sm font-medium text-gray-300 hover:bg-gray-700"
+        >
+          返回交易与资产
+        </Link>
         <input
           className={inputClass}
           value={accountId}
@@ -76,6 +87,20 @@ export function Orders() {
       </PageHeader>
 
       <div className="space-y-4 p-6">
+        {selectedOrderId && (
+          <div className="rounded border border-cyan-900/50 bg-cyan-950/20 px-3 py-2 text-xs text-cyan-200">
+            {orders.data?.some(order => order.cl_ord_id === selectedOrderId) ? (
+              <>
+                已定位深链接订单 <span className="font-mono">{selectedOrderId}</span>
+              </>
+            ) : (
+              <>
+                深链接订单 <span className="font-mono">{selectedOrderId}</span>{' '}
+                不在该账户当前订单列表中。
+              </>
+            )}
+          </div>
+        )}
         {risk.data && risk.data.status !== 'READY' && (
           <div className="rounded-lg border border-orange-900/50 bg-orange-950/20 p-4">
             <p className="text-sm font-medium text-orange-300">
@@ -140,7 +165,14 @@ export function Orders() {
               </thead>
               <tbody className="divide-y divide-gray-800">
                 {orders.data.map(order => (
-                  <tr key={order.cl_ord_id} className="bg-gray-900/40">
+                  <tr
+                    key={order.cl_ord_id}
+                    className={
+                      selectedOrderId === order.cl_ord_id
+                        ? 'bg-cyan-950/20'
+                        : 'bg-gray-900/40'
+                    }
+                  >
                     <td className="px-4 py-3 font-mono text-xs text-gray-300">{order.cl_ord_id}</td>
                     <td className="px-4 py-3 text-gray-200">{order.symbol}</td>
                     <td className="px-4 py-3 text-gray-200">{order.side}</td>
