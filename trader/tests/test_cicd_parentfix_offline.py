@@ -1018,16 +1018,17 @@ def test_release_build_pr_path_never_claims_release_startup():
     job = _build_job()
     assert "pull_request" in job["if"]
     steps = job["steps"]
-    build = _step_with_fragment(steps, "docker/build-push-action")
-    assert build["with"]["push"] == "${{ env.PUBLISH == 'true' }}"
-    publish_only_steps = [
+    build = next(step for step in steps if step.get("id") == "build")
+    assert build["with"]["push"] == "${{ env.PUBLISH == 'true' || env.PUBLISH_PREVIEW == 'true' }}"
+    main_release_steps = [
         _step_with_fragment(steps, "compose_smoke.py"),
         _step_with_fragment(steps, "release_manifest.py"),
-        _step_with_fragment(steps, "docker/login-action"),
         _step_with_fragment(steps, "actions/download-artifact"),
     ]
-    for step in publish_only_steps:
+    for step in main_release_steps:
         assert step.get("if") == "env.PUBLISH == 'true'", step.get("name")
+    login = _step_with_fragment(steps, "docker/login-action")
+    assert login["if"] == "env.PUBLISH == 'true' || env.PUBLISH_PREVIEW == 'true'"
 
 
 def test_release_build_upload_requires_evidence_files():
@@ -1049,6 +1050,54 @@ def test_release_build_upload_requires_evidence_files():
     manifest = _step_with_fragment(steps, "release_manifest.py")
     assert "--startup-smoke reports/compose-smoke/compose-smoke.json" in manifest["run"]
     assert "--output reports/release-manifest.json" in manifest["run"]
+
+
+def test_manual_preview_export_requires_exact_green_commit_and_publishes_both_images():
+    workflow = yaml.safe_load(RELEASE_BUILD_WORKFLOW.read_text(encoding="utf-8"))
+    inputs = workflow[True]["workflow_dispatch"]["inputs"]
+    assert inputs["source_sha"]["required"] is True
+    assert inputs["publish_preview_images"]["default"] is False
+    job = _build_job()
+    assert job["permissions"] == {
+        "contents": "read",
+        "packages": "write",
+        "actions": "read",
+        "checks": "read",
+    }
+    assert job["env"]["SOURCE_SHA"] == (
+        "${{ github.event.workflow_run.head_sha || inputs.source_sha || github.sha }}"
+    )
+    checkout = _step_with_fragment(job["steps"], "actions/checkout")
+    assert checkout["with"]["ref"] == "${{ env.SOURCE_SHA }}"
+    assert job["env"]["PUBLISH"] == (
+        "${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' }}"
+    )
+    verify = next(
+        step
+        for step in job["steps"]
+        if step.get("name") == "Verify manual preview source and CI Gate"
+    )
+    assert "CI Required" in verify["run"]
+    assert 'select(.name == "CI Required")][0].conclusion' in verify["run"]
+    assert "commits/${SOURCE_SHA}/check-runs" in verify["run"]
+    assert "^[0-9a-f]{40}$" in verify["run"]
+    assert verify["env"]["GH_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+    build = next(step for step in job["steps"] if step.get("id") == "build")
+    assert build["with"]["push"] == (
+        "${{ env.PUBLISH == 'true' || env.PUBLISH_PREVIEW == 'true' }}"
+    )
+    ui = next(step for step in job["steps"] if step.get("id") == "preview-ui")
+    assert ui["if"] == "env.PUBLISH_PREVIEW == 'true'"
+    assert ui["with"]["push"] is True
+    assert ui["with"]["file"] == "Frontend/Dockerfile.preview"
+    assert ui["with"]["provenance"] is False
+    assert ui["with"]["sbom"] is False
+
+
+def test_preview_export_does_not_enable_main_release_steps():
+    steps = _build_job()["steps"]
+    for fragment in ("compose_smoke.py", "release_manifest.py", "actions/download-artifact"):
+        assert _step_with_fragment(steps, fragment)["if"] == "env.PUBLISH == 'true'"
 
 
 # --------------------------------------------------------------------------- #

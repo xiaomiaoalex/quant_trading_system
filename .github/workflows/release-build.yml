@@ -15,6 +15,16 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact commit with an already successful CI Gate run
+        required: true
+        type: string
+      publish_preview_images:
+        description: Publish runtime and preview UI for isolated preview use
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -39,9 +49,11 @@ jobs:
       contents: read
       packages: write
       actions: read
+      checks: read
     env:
-      SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      SOURCE_SHA: ${{ github.event.workflow_run.head_sha || inputs.source_sha || github.sha }}
       PUBLISH: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' }}
+      PUBLISH_PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_preview_images }}
     steps:
       - name: Checkout the triggering commit
         uses: actions/checkout@v4
@@ -58,6 +70,22 @@ jobs:
             exit 1
           fi
 
+      - name: Verify manual preview source and CI Gate
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "SOURCE_SHA must be an exact 40-character commit" >&2
+            exit 1
+          fi
+          conclusion="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SOURCE_SHA}/check-runs" \
+            --jq '[.check_runs[] | select(.name == "CI Required")][0].conclusion // ""')"
+          if [ "$conclusion" != "success" ]; then
+            echo "CI Required is not successful for ${SOURCE_SHA}: ${conclusion:-missing}" >&2
+            exit 1
+          fi
+
       - name: Compute image name
         run: |
           echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
@@ -66,20 +94,35 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR (main releases only)
-        if: env.PUBLISH == 'true'
+        if: env.PUBLISH == 'true' || env.PUBLISH_PREVIEW == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Build and publish the explicit preview UI
+        if: env.PUBLISH_PREVIEW == 'true'
+        id: preview-ui
+        uses: docker/build-push-action@v6
+        with:
+          context: Frontend
+          file: Frontend/Dockerfile.preview
+          push: true
+          tags: ${{ env.IMAGE_NAME }}-preview-ui:${{ env.SOURCE_SHA }}
+          labels: |
+            org.opencontainers.image.revision=${{ env.SOURCE_SHA }}
+            org.opencontainers.image.version=${{ env.SOURCE_SHA }}
+          sbom: false
+          provenance: false
+
       - name: Build (and push the main release)
         id: build
         uses: docker/build-push-action@v6
         with:
           context: .
-          push: ${{ env.PUBLISH == 'true' }}
-          load: ${{ env.PUBLISH != 'true' }}
+          push: ${{ env.PUBLISH == 'true' || env.PUBLISH_PREVIEW == 'true' }}
+          load: ${{ env.PUBLISH != 'true' && env.PUBLISH_PREVIEW != 'true' }}
           tags: ${{ env.IMAGE_NAME }}:${{ env.SOURCE_SHA }}
           build-args: |
             QTS_REVISION=${{ env.SOURCE_SHA }}
