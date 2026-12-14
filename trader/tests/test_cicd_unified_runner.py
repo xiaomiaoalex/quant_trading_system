@@ -8,6 +8,7 @@ control exit codes; the real checker semantics stay in the existing scripts.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -15,9 +16,19 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+CI_GATE = ROOT / ".github" / "workflows" / "ci-gate.yml"
+MANIFEST_PATH = ROOT / "ci" / "test_manifest.json"
 sys.path.insert(0, str(ROOT))
 
 from scripts import run_ci_checks  # noqa: E402
+
+
+def _job_block(text: str, job: str) -> str:
+    match = re.search(rf"^  {re.escape(job)}:\s*$", text, re.MULTILINE)
+    assert match is not None, job
+    rest = text[match.end() :]
+    following = re.search(r"^  [A-Za-z0-9_-]+:\s*$", rest, re.MULTILINE)
+    return rest[: following.start()] if following else rest
 
 
 def test_scopes_cover_the_existing_ci_groups_without_new_selection_logic():
@@ -26,8 +37,42 @@ def test_scopes_cover_the_existing_ci_groups_without_new_selection_logic():
     assert run_ci_checks.SCOPES["loopback"]["network"] == "loopback"
     assert run_ci_checks.SCOPES["postgres"]["network"] == "loopback"
     assert run_ci_checks.SCOPES["research-ai"]["subset"] == "research_ai"
+    assert run_ci_checks.SCOPES["control"]["subset"] == "control"
+    assert run_ci_checks.SCOPES["control"]["network"] == "offline"
+    assert run_ci_checks.SCOPES["control"]["junit"] == "reports/junit-control.xml"
     assert run_ci_checks.SCOPES["windows-guard"]["platforms"] == ("windows",)
     assert run_ci_checks.SCOPES["linux-docker"]["platforms"] == ("linux",)
+
+
+def test_control_manifest_job_and_subset_are_required_and_complete():
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    assert manifest["ci_jobs"]["control-gate"] == {"subset": "control", "required": True}
+    assert set(manifest["ci_subsets"]["control"]) == {
+        "test_binance_degraded_cascade.py",
+        "test_hard_properties.py",
+        "test_trading_api.py",
+        "test_trading_service.py",
+    }
+    classified = {name for entries in manifest["groups"].values() for name in entries}
+    for name in manifest["ci_subsets"]["control"]:
+        assert name in classified
+        assert (ROOT / "trader" / "tests" / name).is_file()
+
+
+def test_control_gate_runs_the_complete_audited_subset():
+    block = _job_block(CI_GATE.read_text(encoding="utf-8"), "control-gate")
+    assert "name: Control Gate" in block
+    assert "QTS_TEST_SUBSET: control" in block
+    assert "QTS_TEST_GROUP: p0" not in block
+    assert "python scripts/run_ci_checks.py --scope control --reports-dir reports" in block
+    assert "trader/tests/test_" not in block
+    assert re.search(r"(?<!\S)-k(?!\S)", block) is None
+    assert "needs: [manifest-gate]" in block
+
+
+def test_ci_required_depends_on_control_gate():
+    block = _job_block(CI_GATE.read_text(encoding="utf-8"), "ci-required")
+    assert re.search(r"^\s*-\s*control-gate\s*$", block, re.MULTILINE)
 
 
 def test_reports_dir_must_stay_inside_the_workspace():
@@ -146,7 +191,15 @@ def test_manifest_scope_runs_the_real_checker():
 
 
 def test_required_junit_evidence_is_declared_for_all_test_scopes():
-    for scope in ("p0", "offline", "loopback", "postgres", "research-ai", "windows-guard"):
+    for scope in (
+        "p0",
+        "offline",
+        "loopback",
+        "postgres",
+        "research-ai",
+        "control",
+        "windows-guard",
+    ):
         assert run_ci_checks.SCOPES[scope]["junit"].endswith(".xml")
         assert "junit" in run_ci_checks.SCOPES[scope]["checks"]
     assert "coverage" in run_ci_checks.SCOPES["offline"]["checks"]

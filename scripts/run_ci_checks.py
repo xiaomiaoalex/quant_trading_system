@@ -11,6 +11,8 @@ Supported scopes map to existing manifest groups and job parameters:
 * ``manifest`` - test manifest audit only;
 * ``p0``, ``offline``, ``loopback``, ``postgres`` - one test group plus its
   existing JUnit gate (offline additionally enforces the coverage floors);
+* ``control`` - audited control-contract subset (trading API, degraded
+  cascade, hard properties and trading service) plus its JUnit gate;
 * ``windows-guard`` - Windows-only phase 6 guard subset;
 * ``linux-docker`` - Linux-only Compose configuration gate.
 """
@@ -44,6 +46,13 @@ SCOPES: dict[str, dict[str, Any]] = {
         "group": "p0",
         "network": "offline",
         "junit": "reports/junit-p0.xml",
+        "checks": ("pytest", "junit"),
+    },
+    "control": {
+        "platforms": ("linux", "windows"),
+        "subset": "control",
+        "network": "offline",
+        "junit": "reports/junit-control.xml",
         "checks": ("pytest", "junit"),
     },
     "offline": {

@@ -433,6 +433,39 @@ async def test_control_actions_are_commands_with_audit_identity():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"account_id": "acct", "action": "BLOCK_NEW_RISK"},
+        {"command_id": "ctl-missing-account", "action": "BLOCK_NEW_RISK"},
+        {"command_id": "ctl-missing-action", "account_id": "acct"},
+        {"command_id": "", "account_id": "acct", "action": "BLOCK_NEW_RISK"},
+        {"command_id": "x" * 129, "account_id": "acct", "action": "BLOCK_NEW_RISK"},
+        {"command_id": "ctl-bad-action", "account_id": "acct", "action": "NOT_AN_ACTION"},
+        {
+            "command_id": "ctl-bad-reason",
+            "account_id": "acct",
+            "action": "BLOCK_NEW_RISK",
+            "reason": "x" * 501,
+        },
+    ],
+)
+async def test_control_invalid_payloads_are_rejected_with_422(payload):
+    client, service, _ = await build_client()
+    try:
+        csrf = await login(client)
+        response = await client.post(
+            "/v1/trading/control", json=payload, headers={"x-csrf-token": csrf}
+        )
+        assert response.status_code == 422, response.text
+        listed = await service.list_commands("acct")
+        assert listed["items"] == []
+        assert listed["total"] == 0
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_reason_bearing_control_survives_the_control_execution_split():
     client, _, execution = await build_split_client()
     try:

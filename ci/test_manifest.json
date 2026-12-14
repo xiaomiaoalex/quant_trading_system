@@ -295,6 +295,10 @@
   "phase6-guard-gate": {
    "subset": "phase6_guard",
    "required": true
+  },
+  "control-gate": {
+   "subset": "control",
+   "required": true
   }
  },
  "ci_required_non_test_jobs": [
@@ -308,6 +312,12 @@
   "pr-preview-smoke-gate"
  ],
  "ci_subsets": {
+  "control": [
+   "test_binance_degraded_cascade.py",
+   "test_hard_properties.py",
+   "test_trading_api.py",
+   "test_trading_service.py"
+  ],
   "research_ai": [
    "test_backtest_risk_replay.py",
    "test_event_driven_risk_replay.py",

@@ -33,6 +33,13 @@ optional ops 任务不会把它算作必需检查。该必需 job：
 Paper 晋级、Paper 不启用 Live、HITL 审批禁止直接执行、研究准入安全。它不是新的
 分类组，不改变文件的唯一归属。
 
+`ci_subsets.control` 同样不新增分类组，由 `Control Gate` 以
+`QTS_TEST_SUBSET=control` 完整运行 `test_trading_api.py`、
+`test_binance_degraded_cascade.py`、`test_hard_properties.py` 和
+`test_trading_service.py`：控制命令身份与风险否决、降级级联、硬性质以及交易服务
+控制路径。该 Job 使用 `offline` 网络策略、锁定依赖与 JUnit/JSON 证据，零 skip 才通过；
+不使用 `-k` 或旧的风险事件路由选择，也不通过 `QTS_TEST_GROUP=p0` 隐式扩大或漏测。
+
 `trader/tests/conftest.py` 在收集阶段读取 manifest：
 
 - 未分类文件直接使收集失败（exit 4），新增测试不能静默逃逸所有门禁；

@@ -8,11 +8,27 @@ from drifting before an administrator applies it.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 RULESET = ROOT / "deploy" / "github-ruleset.ci-required.json"
 MIGRATION_DOC = ROOT / "deploy" / "RULESET_MIGRATION.md"
+CI_GATE = ROOT / ".github" / "workflows" / "ci-gate.yml"
+
+_TRANSITIONAL_CHECKS = {
+    "import-gate": ("Import Gate", "trader/tests --collect-only"),
+    "p0-gate": ("P0 Regression Tests", "--scope p0"),
+    "control-gate": ("Control Gate", "--scope control"),
+}
+
+
+def _job_block(text: str, job: str) -> str:
+    match = re.search(rf"^  {re.escape(job)}:\s*$", text, re.MULTILINE)
+    assert match is not None, job
+    rest = text[match.end() :]
+    following = re.search(r"^  [A-Za-z0-9_-]+:\s*$", rest, re.MULTILINE)
+    return rest[: following.start()] if following else rest
 
 
 def _ruleset() -> dict:
@@ -54,3 +70,11 @@ def test_migration_document_states_it_was_not_applied():
     assert "未执行" in text
     assert "CI Required" in text
     assert "13369928" in text
+
+
+def test_transitional_required_checks_are_real_workflow_jobs():
+    text = CI_GATE.read_text(encoding="utf-8")
+    for job, (context, marker) in _TRANSITIONAL_CHECKS.items():
+        block = _job_block(text, job)
+        assert f"name: {context}" in block
+        assert marker in block
