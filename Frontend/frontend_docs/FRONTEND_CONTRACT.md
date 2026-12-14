@@ -719,10 +719,15 @@ interface GetLatestSnapshotParams {
 请求 / 响应模型见 `contract_models.md` §5.2，端点细节见 `contract_endpoints.md` §5.2。
 历史任务 / 数据集新增可选字段 `research_dataset_id: string | null`（指向 `ds_*`）。
 
-前端行为约定（路由 `/research/data`、`/research/backtests`）：
+前端行为约定（2026-12-10 起权威路由为 `/data`、`/research`；旧 `/research/data`、
+`/research/backtests` 按 [ROUTE_MIGRATION.md](ROUTE_MIGRATION.md) 转向并保留
+`dataset_id`/`run_id`/`job_id`）：
 
-- `/research/data` 展示 Research 数据集目录（只读元数据），并复用既有历史归档导入能力
-  （下载 → SHA-256 校验 → 发布 Binance 官方整月 BTCUSDT/ETHUSDT 1m 数据）。
+- `/data` 展示 Research 数据集目录（只读元数据）与历史归档导入能力
+  （下载 → SHA-256 校验 → 发布 Binance 官方整月 BTCUSDT/ETHUSDT 1m 数据）；
+  支持 `?dataset_id=` 选择数据集、`?job_id=` 定位历史任务（不在最近 100 条时显式说明）。
+- `/research` 负责回测提交、运行列表与运行详情；`?dataset_id=`、`?run_id=` 可深链恢复。
+  旧 `/research/backtests` 地址转向 `/research`。
 - 只有 `official_eligible === true` 的 Research 数据集允许提交回测；资格不足或数据集资格
   查询失败时禁用提交按钮并展示明确原因。
 - 单币、单月、单数据集：一次只提交一个 `dataset_id`。
@@ -734,6 +739,26 @@ interface GetLatestSnapshotParams {
   刷新后按 `run_id` 重新查询。
 - 所有响应经 Zod 运行时校验（`src/contracts/research.ts`）；字段漂移会以错误态呈现，
   不静默渲染。
+
+### 7.10 策略运行与评价只读观察（Demo）
+
+`/strategies` 页在运行时事实可信时展示执行端发布的只读观察；与交易就绪严格区分。
+
+| 方法 | 路径 | 描述 |
+|------|------|------|
+| GET | `/v1/trading/books?account_id=` | 各资金簿余额、持仓、可用 / 冻结、权益与估值完整性 |
+| GET | `/v1/executions?account_id=&deployment_id=` | 本部署成交明细与原币种费用 |
+
+前端行为约定：
+
+- 仅当 `status === "current"`、执行观察未过期（`isExecutionObservationCurrent`）、无读取失败 /
+  刷新中，且 `account_id` / `strategy_id` / `deployment_id` / `book_id` 均明确时发起只读查询；
+  否则降级且**不发起任何请求**。
+- books 按事实 `book_id` 精确匹配；只展示后端给出的 `valuation_complete` / `equity` /
+  `positions` / `available` / `held`。估值不完整时权益显示「权益不可用」，不硬编码 0。
+- 资金簿可能包含人工准备交易，不能等同策略收益；前端不推导盈亏、不伪造绩效数字。
+- 展示真实 `warmup_state` / `strategy_ready`（空值显示「未知」）；明确标注「仅观察，不代表交易就绪」。
+- 空、请求错误、身份不匹配分别展示空态 / 错误态 / 身份不匹配，不伪造成交；全程不发起写请求。
 
 ---
 

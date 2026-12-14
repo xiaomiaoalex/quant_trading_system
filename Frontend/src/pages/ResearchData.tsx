@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
 import { PageHeader } from '@/components/layout'
 import { HistoryDataPanel, ResearchDatasetCatalog } from '@/components'
 import { useHistoryJobs, useResearchDatasets } from '@/hooks'
@@ -14,6 +15,9 @@ const MONTH_PATTERN = /^\d{4}-(0[1-9]|1[0-2])$/
  * Research 数据集出现在目录中，并带有 official_eligible 标记。
  */
 export function ResearchData() {
+  const [searchParams, setSearchParams] = useSearchParams()
+  const selectedDatasetId = searchParams.get('dataset_id')
+  const runId = searchParams.get('run_id')
   const [symbol, setSymbol] = useState('')
   const [month, setMonth] = useState('')
   const [officialOnly, setOfficialOnly] = useState(false)
@@ -32,6 +36,12 @@ export function ResearchData() {
 
   // 归档任务发布出 Research 数据集后刷新目录。
   const refetchDatasets = datasetsQuery.refetch
+  const selectDataset = (datasetId: string) => {
+    const next = new URLSearchParams(searchParams)
+    if (datasetId) next.set('dataset_id', datasetId)
+    else next.delete('dataset_id')
+    setSearchParams(next, { replace: true })
+  }
   const seenSucceeded = useRef<Set<string>>(new Set())
   useEffect(() => {
     const jobs = jobsQuery.data ?? []
@@ -110,15 +120,28 @@ export function ResearchData() {
           onRetry={() => void datasetsQuery.refetch()}
           isFetching={datasetsQuery.isFetching}
           lastUpdatedAt={datasetsQuery.dataUpdatedAt || undefined}
+          selectedDatasetId={selectedDatasetId}
+          runId={runId}
+          onSelect={selectDataset}
         />
 
         <div>
-          <div className="mb-3">
-            <h2 className="text-sm font-semibold text-white">历史归档导入</h2>
-            <p className="mt-1 text-xs text-accent-3">
-              复用既有历史归档导入能力：下载 Binance 官方整月归档 → SHA-256 校验 → 发布为 Research
-              数据集（BTCUSDT / ETHUSDT · 1m）。发布完成的任务会携带 research_dataset_id。
-            </p>
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-white">历史归档导入</h2>
+              <p className="mt-1 text-xs text-accent-3">
+                复用既有历史归档导入能力：下载 Binance 官方整月归档 → SHA-256 校验 → 发布为 Research
+                数据集（BTCUSDT / ETHUSDT · 1m）。发布完成的任务会携带 research_dataset_id。
+              </p>
+            </div>
+            {jobsQuery.data?.some(job => job.status === 'SUCCEEDED' && job.research_dataset_id) && (
+              <Link
+                to={`/research/data?dataset_id=${encodeURIComponent(jobsQuery.data.find(job => job.status === 'SUCCEEDED' && job.research_dataset_id)?.research_dataset_id ?? '')}`}
+                className="rounded bg-cyan-900/40 px-3 py-1.5 text-xs text-cyan-200 hover:bg-cyan-900/60"
+              >
+                查看已发布研究版本
+              </Link>
+            )}
           </div>
           <HistoryDataPanel />
         </div>

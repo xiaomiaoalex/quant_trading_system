@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { clsx } from 'clsx'
 import { ConfirmDialog, ErrorState, LoadingState } from '@/components/ui'
 import {
@@ -260,7 +261,13 @@ export function CryptoRiskOps() {
 
   return (
     <div className="min-h-screen bg-gray-900">
-      <PageHeader title="Crypto Risk">
+      <PageHeader title="加密风险运维详情">
+        <Link
+          to="/risk"
+          className="rounded-md bg-gray-800 px-3 py-1.5 text-sm font-medium text-gray-300 hover:bg-gray-700"
+        >
+          返回风险控制
+        </Link>
         <button
           type="button"
           onClick={() => {

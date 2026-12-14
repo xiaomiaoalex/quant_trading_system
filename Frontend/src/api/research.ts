@@ -8,7 +8,6 @@ import {
   ResearchStrategyListSchema,
 } from '@/contracts/research'
 import type {
-  ActionResult,
   BinanceOHLCVIngestionRequest,
   BinanceOHLCVIngestionResult,
   BinanceOHLCVWorkerStatus,
@@ -19,22 +18,12 @@ import type {
   HistoryJobCreateRequest,
   OHLCVImportRequest,
   OHLCVImportResponse,
-  PortfolioAutopilotDecision,
-  PortfolioAutopilotSnapshot,
-  PortfolioAutopilotTickRequest,
-  PromotePaperResponse,
   ResearchBacktestCreateRequest,
   ResearchBacktestRun,
   ResearchDatasetQuery,
   ResearchDatasetSummary,
   ResearchStrategySummary,
   StrategyAllocationProfile,
-  StrategyAllocationProfileUpdateRequest,
-  StrategyCandidate,
-  StrategyCandidateCreateRequest,
-  StrategyCandidateDebugRequest,
-  StrategyCandidateDebugResponse,
-  StrategyCandidateBacktestRequest,
 } from '@/types'
 
 /** 运行时契约校验：响应漂移不能被静默渲染。 */
@@ -220,65 +209,8 @@ export class ResearchAPI extends APIClient {
     return parseResearchBacktestRun(raw, 'Research backtest cancel')
   }
 
-  async listCandidates(): Promise<StrategyCandidate[]> {
-    return this.get<StrategyCandidate[]>('/v1/strategy-candidates')
-  }
-
-  async getCandidate(candidateId: string): Promise<StrategyCandidate> {
-    return this.get<StrategyCandidate>(`/v1/strategy-candidates/${candidateId}`)
-  }
-
-  async createCandidate(request: StrategyCandidateCreateRequest): Promise<StrategyCandidate> {
-    return this.post<StrategyCandidate>('/v1/strategy-candidates', request)
-  }
-
-  async deleteCandidate(candidateId: string): Promise<ActionResult> {
-    return this.delete<ActionResult>(`/v1/strategy-candidates/${candidateId}`)
-  }
-
-  async debugCandidate(
-    candidateId: string,
-    request: StrategyCandidateDebugRequest,
-  ): Promise<StrategyCandidateDebugResponse> {
-    return this.post<StrategyCandidateDebugResponse>(`/v1/strategy-candidates/${candidateId}/debug`, request)
-  }
-
-  async runCandidateBacktest(
-    candidateId: string,
-    request: StrategyCandidateBacktestRequest,
-  ): Promise<StrategyCandidate> {
-    return this.post<StrategyCandidate>(`/v1/strategy-candidates/${candidateId}/backtests`, request)
-  }
-
-  async validateCandidate(candidateId: string): Promise<StrategyCandidate> {
-    return this.post<StrategyCandidate>(`/v1/strategy-candidates/${candidateId}/validate`)
-  }
-
-  async promoteCandidateToPaper(candidateId: string): Promise<PromotePaperResponse> {
-    return this.post<PromotePaperResponse>(`/v1/strategy-candidates/${candidateId}/promote-paper`)
-  }
-
   async listAllocations(): Promise<StrategyAllocationProfile[]> {
     return this.get<StrategyAllocationProfile[]>('/v1/allocations')
-  }
-
-  async upsertAllocation(
-    deploymentId: string,
-    request: StrategyAllocationProfileUpdateRequest,
-  ): Promise<StrategyAllocationProfile> {
-    return this.put<StrategyAllocationProfile>(`/v1/allocations/${deploymentId}`, request)
-  }
-
-  async getAutopilotSnapshot(): Promise<PortfolioAutopilotSnapshot> {
-    return this.get<PortfolioAutopilotSnapshot>('/v1/portfolio-autopilot/snapshot')
-  }
-
-  async tickAutopilot(request: PortfolioAutopilotTickRequest): Promise<PortfolioAutopilotSnapshot> {
-    return this.post<PortfolioAutopilotSnapshot>('/v1/portfolio-autopilot/tick', request)
-  }
-
-  async listAutopilotDecisions(): Promise<PortfolioAutopilotDecision[]> {
-    return this.get<PortfolioAutopilotDecision[]>('/v1/portfolio-autopilot/decisions')
   }
 }
 

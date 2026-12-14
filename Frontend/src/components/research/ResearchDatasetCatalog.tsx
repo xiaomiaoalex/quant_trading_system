@@ -1,4 +1,5 @@
 import { clsx } from 'clsx'
+import { Link } from 'react-router-dom'
 import { EmptyState, ErrorState, LoadingState } from '@/components/ui'
 import type { ResearchDatasetSummary } from '@/types'
 import { formatCoverageMs } from '@/utils/researchBacktest'
@@ -11,6 +12,9 @@ interface ResearchDatasetCatalogProps {
   onRetry: () => void
   isFetching?: boolean
   lastUpdatedAt?: number
+  selectedDatasetId?: string | null
+  runId?: string | null
+  onSelect?: (datasetId: string) => void
 }
 
 function eligibilityReason(dataset: ResearchDatasetSummary): string {
@@ -33,6 +37,9 @@ export function ResearchDatasetCatalog({
   onRetry,
   isFetching,
   lastUpdatedAt,
+  selectedDatasetId,
+  runId,
+  onSelect,
 }: ResearchDatasetCatalogProps) {
   return (
     <div className="rounded-lg border border-gray-700 bg-gray-800/50 overflow-hidden">
@@ -93,7 +100,13 @@ export function ResearchDatasetCatalog({
               </thead>
               <tbody className="divide-y divide-gray-700">
                 {datasets.map(dataset => (
-                  <tr key={dataset.dataset_id} className="table-row-hover align-top">
+                  <tr
+                    key={dataset.dataset_id}
+                    className={clsx(
+                      'table-row-hover align-top',
+                      selectedDatasetId === dataset.dataset_id && 'bg-cyan-950/20',
+                    )}
+                  >
                     <td className="px-4 py-3">
                       <div className="font-mono text-xs text-gray-300 break-all">{dataset.dataset_id}</div>
                       <div className="mt-1 text-xs text-gray-500">
@@ -101,6 +114,30 @@ export function ResearchDatasetCatalog({
                       </div>
                       <div className="text-xs text-gray-500">
                         provenance: {shortSha(dataset.provenance_hash)}
+                      </div>
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        {selectedDatasetId === dataset.dataset_id && (
+                          <span className="rounded bg-cyan-950/40 px-2 py-1 text-cyan-300">
+                            已选择
+                          </span>
+                        )}
+                        {onSelect && (
+                          <button
+                            type="button"
+                            onClick={() => onSelect(dataset.dataset_id)}
+                            className="rounded bg-gray-700 px-2 py-1 text-gray-200 hover:bg-gray-600"
+                          >
+                            选择该版本
+                          </button>
+                        )}
+                        {dataset.official_eligible && (
+                          <Link
+                            to={`/research?dataset_id=${encodeURIComponent(dataset.dataset_id)}${runId ? `&run_id=${encodeURIComponent(runId)}` : ''}`}
+                            className="rounded bg-cyan-900/40 px-2 py-1 text-cyan-200 hover:bg-cyan-900/60"
+                          >
+                            用该版本回测
+                          </Link>
+                        )}
                       </div>
                     </td>
                     <td className="px-4 py-3 text-sm text-gray-300">{dataset.symbol ?? '-'}</td>

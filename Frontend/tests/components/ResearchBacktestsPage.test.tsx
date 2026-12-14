@@ -3,6 +3,7 @@ import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, useLocation } from 'react-router-dom'
+import { ConsoleResearch } from '@/pages/ConsoleResearch'
 import { ResearchBacktests } from '@/pages/ResearchBacktests'
 import { researchAPI } from '@/api'
 import type {
@@ -129,6 +130,28 @@ describe('ResearchBacktests page', () => {
     ).toBeInTheDocument()
   })
 
+  it('restores a selected dataset from the URL without changing the URL', async () => {
+    renderPage('/research/backtests?dataset_id=ds_eligible')
+
+    const datasetSelect = await screen.findByLabelText('Research dataset')
+    await waitFor(() => {
+      expect(datasetSelect).toHaveValue('ds_eligible')
+    })
+    expect(screen.getByTestId('location').textContent).toBe(
+      '/research/backtests?dataset_id=ds_eligible',
+    )
+  })
+
+  it('shows a failed run-detail request as an error state instead of an empty selection', async () => {
+    vi.mocked(researchAPI.getResearchBacktest).mockRejectedValue({
+      code: 'HTTP_404',
+      message: 'Research backtest run not found',
+    })
+    renderPage('/research/backtests?run_id=bt_missing')
+    expect(await screen.findByText('加载运行详情失败', {}, { timeout: 4000 })).toBeInTheDocument()
+    expect(screen.getByText(/HTTP_404/)).toBeInTheDocument()
+  })
+
   it('submits the official-eligible dataset with the frozen manifest and selects the new run', async () => {
     renderPage('/research/backtests')
 
@@ -159,9 +182,66 @@ describe('ResearchBacktests page', () => {
     // 提交后 run_id 写入 URL（刷新后可恢复），详情区展示新运行。
     await waitFor(() => {
       expect(screen.getByTestId('location').textContent).toBe(
-        '/research/backtests?run_id=bt_new',
+        '/research/backtests?dataset_id=ds_eligible&run_id=bt_new',
       )
     })
     expect(await screen.findByText('已提交事件回测：bt_new')).toBeInTheDocument()
+  })
+})
+
+
+describe('ConsoleResearch run detail error states', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(researchAPI.listResearchDatasets).mockResolvedValue([eligibleDataset])
+    vi.mocked(researchAPI.listResearchStrategies).mockResolvedValue([strategy])
+    vi.mocked(researchAPI.listResearchBacktests).mockResolvedValue([])
+  })
+
+  function renderConsole(entry: string) {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    return render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={[entry]}>
+          <ConsoleResearch />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+  }
+
+  it('shows an error state for a missing run instead of an empty selection', async () => {
+    vi.mocked(researchAPI.getResearchBacktest).mockRejectedValue({
+      code: 'HTTP_404',
+      message: 'Research backtest run not found',
+    })
+    renderConsole('/research?run_id=bt_missing')
+
+    expect(
+      await screen.findByText('加载运行详情失败', {}, { timeout: 4000 }),
+    ).toBeInTheDocument()
+    expect(screen.queryByText('未选择运行结果')).not.toBeInTheDocument()
+  })
+
+  it('shows an error state for a network failure instead of an empty selection', async () => {
+    vi.mocked(researchAPI.getResearchBacktest).mockRejectedValue({
+      code: 'NETWORK_ERROR',
+      message: 'Unable to reach server',
+    })
+    renderConsole('/research?run_id=bt_network')
+
+    expect(
+      await screen.findByText('加载运行详情失败', {}, { timeout: 4000 }),
+    ).toBeInTheDocument()
+    expect(screen.queryByText('未选择运行结果')).not.toBeInTheDocument()
+  })
+
+  it('keeps the no-selection empty state when no run_id is present', async () => {
+    vi.mocked(researchAPI.getResearchBacktest).mockResolvedValue(createRun())
+    renderConsole('/research')
+
+    expect(await screen.findByText('未选择运行结果')).toBeInTheDocument()
+    expect(vi.mocked(researchAPI.getResearchBacktest)).not.toHaveBeenCalled()
   })
 })

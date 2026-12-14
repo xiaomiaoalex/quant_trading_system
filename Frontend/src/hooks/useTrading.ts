@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { onlineManager, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { tradingAPI } from '@/api'
 import type { CommandReceipt } from '@/types'
 
@@ -40,11 +40,26 @@ export function useCommandStatus(accountId: string, commandId: string | null) {
   })
 }
 
+export class CancelNotSentError extends Error {
+  readonly code = 'CANCEL_NOT_SENT'
+
+  constructor() {
+    super('当前离线，撤单未发送。请联网刷新后重新确认。')
+    this.name = 'CancelNotSentError'
+  }
+}
+
 export function useCancelOrder(accountId: string) {
   const queryClient = useQueryClient()
   return useMutation<CommandReceipt, unknown, { clOrdId: string; commandId: string }>({
-    mutationFn: ({ clOrdId, commandId }) =>
-      tradingAPI.cancelOrder(clOrdId, { command_id: commandId, account_id: accountId }),
+    networkMode: 'always',
+    retry: false,
+    mutationFn: async ({ clOrdId, commandId }) => {
+      if (!onlineManager.isOnline() || navigator.onLine === false) {
+        throw new CancelNotSentError()
+      }
+      return tradingAPI.cancelOrder(clOrdId, { command_id: commandId, account_id: accountId })
+    },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: tradingKeys.orders(accountId) })
     },

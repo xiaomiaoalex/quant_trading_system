@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -14,6 +15,8 @@ from trader.adapters.broker.spot_execution_adapter import (
 )
 from trader.core.application.ports import BrokerBusinessError, BrokerNetworkError, BrokerOrder
 from trader.core.domain.models.order import OrderSide, OrderStatus, OrderType
+from trader.tests.test_trading_service import bootstrap, make_service
+from trader.tests.test_trading_service import command as service_command
 from trader.trading.models import ExchangeOutcome, PlaceOrderCommand
 
 
@@ -42,6 +45,7 @@ class FakeBroker:
     def __init__(self):
         self.place_error = None
         self.cancel_error = None
+        self.exchange_info_error = None
         self.query_result = broker_order()
         self.account = {
             "balances": [
@@ -66,9 +70,13 @@ class FakeBroker:
         }
         self.place_calls = []
         self.cancel_calls = []
+        self.exchange_info_calls = []
         self.exchange_info = {
             "symbols": [
                 {
+                    "symbol": "BTCUSDT",
+                    "status": "TRADING",
+                    "isSpotTradingAllowed": True,
                     "quoteAssetPrecision": 2,
                     "filters": [
                         {"filterType": "LOT_SIZE", "stepSize": "0.00001"},
@@ -83,6 +91,9 @@ class FakeBroker:
         return self.account
 
     async def get_exchange_info(self, symbol=None):
+        self.exchange_info_calls.append(symbol)
+        if self.exchange_info_error is not None:
+            raise self.exchange_info_error
         return self.exchange_info
 
     async def place_order(self, **kwargs):
@@ -123,6 +134,10 @@ def command():
         side="BUY",
         qty=Decimal("1"),
         price=Decimal("100"),
+        order_type="LIMIT",
+        book_id="book:test",
+        price_source="SIGNAL_LIMIT",
+        price_at_ms=1_000_000,
     )
 
 
@@ -291,6 +306,9 @@ async def test_market_buy_rounds_the_quote_amount_to_the_asset_precision():
             qty=Decimal("0.0002"),
             price=Decimal("77551.96"),
             order_type="MARKET",
+            book_id="book:test",
+            price_source="MARKET_REFERENCE_TICKER",
+            price_at_ms=1_000_000,
         ),
         "qts-m",
     )
@@ -315,6 +333,9 @@ async def test_market_sell_quantity_is_floored_to_the_step_size():
             qty=Decimal("0.001234567"),
             price=Decimal("77551.96"),
             order_type="MARKET",
+            book_id="book:test",
+            price_source="MARKET_REFERENCE_TICKER",
+            price_at_ms=1_000_000,
         ),
         "qts-s",
     )
@@ -336,9 +357,265 @@ async def test_limit_below_minimum_notional_is_rejected_without_sending():
             qty=Decimal("0.0001"),
             price=Decimal("100"),
             order_type="LIMIT",
+            book_id="book:test",
+            price_source="SIGNAL_LIMIT",
+            price_at_ms=1_000_000,
         ),
         "qts-small",
     )
     assert result.outcome == ExchangeOutcome.REJECTED
     assert "NOTIONAL_BELOW_MINIMUM" in result.reason
     assert broker.place_calls == []
+
+
+def test_expired_in_match_is_classified_as_terminal_cancel() -> None:
+    """Binance STP can report EXPIRED_IN_MATCH for a resting order.
+
+    The recovery backfill must classify that terminal status instead of raising
+    and making the whole account unreadable.
+    """
+    from trader.adapters.broker.binance_spot_demo_broker import (
+        BinanceSpotDemoBroker,
+        BinanceSpotDemoBrokerConfig,
+    )
+
+    broker = BinanceSpotDemoBroker(BinanceSpotDemoBrokerConfig(api_key="test", secret_key="test"))
+    assert broker._parse_order_status("EXPIRED_IN_MATCH") == OrderStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_fetch_trades_filters_retained_history_before_the_lookback() -> None:
+    """A sandbox may return retained trades even when startTime is supplied.
+
+    Trades before the recovery window are already represented by opening
+    balances; replaying them into a fresh ledger creates UNBOOKED_EXECUTIONS.
+    """
+    broker = FakeBroker()
+    broker.trades["BTCUSDT"] = [
+        {
+            "id": 1,
+            "orderId": "old-order",
+            "price": "90",
+            "qty": "0.1",
+            "commission": "0.01",
+            "commissionAsset": "USDT",
+            "time": 1_000_000,
+        },
+        {
+            "id": 2,
+            "orderId": "new-order",
+            "price": "100",
+            "qty": "0.1",
+            "commission": "0.01",
+            "commissionAsset": "USDT",
+            "time": 2_000_000,
+        },
+    ]
+    provider = BinanceSpotSnapshotProvider(
+        broker, account_id="acct", symbols=["BTCUSDT"], clock=lambda: 2_000_100
+    )
+    trades, complete = await provider.fetch_trades("BTCUSDT", 1_500_000)
+    assert complete is True
+    assert [trade["id"] for trade in trades] == [2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status", ["BREAK", "HALT", "UNKNOWN", None, " trading ", "trading", "TRADING "]
+)
+async def test_symbol_must_be_live_trading_before_any_send(status):
+    broker = FakeBroker()
+    symbol_info = {"symbol": "BTCUSDT", "quoteAssetPrecision": 2}
+    if status is not None:
+        symbol_info["status"] = status
+    broker.exchange_info = {"symbols": [symbol_info]}
+    port = BinanceSpotExchangePort(broker)
+
+    result = await port.place_order(command(), "qts-halt")
+
+    assert result.outcome == ExchangeOutcome.REJECTED
+    assert "SYMBOL_NOT_TRADING" in result.reason
+    assert broker.place_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "symbols",
+    [
+        [],
+        [{"symbol": "ETHUSDT", "status": "TRADING", "quoteAssetPrecision": 2}],
+    ],
+)
+async def test_exchange_info_must_describe_the_requested_symbol(symbols):
+    broker = FakeBroker()
+    broker.exchange_info = {"symbols": symbols}
+    port = BinanceSpotExchangePort(broker)
+
+    result = await port.place_order(command(), "qts-mismatch")
+
+    assert result.outcome == ExchangeOutcome.REJECTED
+    assert "SYMBOL_NOT_FOUND:BTCUSDT" in result.reason
+    assert broker.place_calls == []
+
+
+@pytest.mark.asyncio
+async def test_explicitly_disabled_spot_market_is_rejected_locally():
+    broker = FakeBroker()
+    broker.exchange_info["symbols"][0]["isSpotTradingAllowed"] = False
+    port = BinanceSpotExchangePort(broker)
+
+    result = await port.place_order(command(), "qts-spot-disabled")
+
+    assert result.outcome == ExchangeOutcome.REJECTED
+    assert "SPOT_TRADING_NOT_ALLOWED" in result.reason
+    assert broker.place_calls == []
+
+
+@pytest.mark.asyncio
+async def test_each_send_reads_live_exchange_info_and_recovers_after_trading_resumes():
+    broker = FakeBroker()
+    trading = broker.exchange_info
+    halted = {"symbols": [{"symbol": "BTCUSDT", "status": "HALT", "quoteAssetPrecision": 2}]}
+    port = BinanceSpotExchangePort(broker)
+
+    first = await port.place_order(command(), "qts-1")
+    assert first.outcome == ExchangeOutcome.ACCEPTED
+
+    broker.exchange_info = halted
+    blocked = await port.place_order(command(), "qts-2")
+    assert blocked.outcome == ExchangeOutcome.REJECTED
+    assert "SYMBOL_NOT_TRADING:HALT" in blocked.reason
+    assert len(broker.place_calls) == 1
+
+    broker.exchange_info = trading
+    resumed = await port.place_order(command(), "qts-3")
+    assert resumed.outcome == ExchangeOutcome.ACCEPTED
+    assert len(broker.place_calls) == 2
+    assert broker.exchange_info_calls == ["BTCUSDT", "BTCUSDT", "BTCUSDT"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_and_query_are_not_gated_by_the_new_order_symbol_check():
+    broker = FakeBroker()
+    broker.exchange_info = {"symbols": [{"symbol": "BTCUSDT", "status": "HALT"}]}
+    port = BinanceSpotExchangePort(broker)
+
+    assert (await port.cancel_order("acct", "qts-1", "c-1", "BTCUSDT")).outcome == (
+        ExchangeOutcome.ACCEPTED
+    )
+    assert (await port.query_order("acct", "qts-1", "BTCUSDT")).outcome == (
+        ExchangeOutcome.ACCEPTED
+    )
+    assert broker.exchange_info_calls == []
+
+
+@pytest.mark.asyncio
+async def test_local_rejection_releases_the_hold_and_network_uncertainty_keeps_it():
+    broker = FakeBroker()
+    service = make_service(exchange=BinanceSpotExchangePort(broker))
+    await bootstrap(service)
+
+    broker.exchange_info = {"symbols": [{"symbol": "BTCUSDT", "status": "HALT"}]}
+    rejected = await service.place(service_command(command_id="cmd-halt"))
+    assert rejected.status == "FAILED"
+    assert rejected.order_status == "REJECTED"
+    assert "SYMBOL_NOT_TRADING:HALT" in rejected.error
+    assert broker.place_calls == []
+    assert not (await service.store.read("acct")).holds
+
+    broker.exchange_info = {
+        "symbols": [
+            {
+                "symbol": "BTCUSDT",
+                "status": "TRADING",
+                "quoteAssetPrecision": 2,
+                "filters": [
+                    {"filterType": "LOT_SIZE", "stepSize": "0.00001"},
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                    {"filterType": "NOTIONAL", "minNotional": "10"},
+                ],
+            }
+        ]
+    }
+    accepted = await service.place(service_command(command_id="cmd-live"))
+    assert accepted.status == "CONFIRMED"
+    assert len(broker.place_calls) == 1
+
+    broker.exchange_info_error = BrokerNetworkError("exchange info timeout")
+    uncertain = await service.place(service_command(command_id="cmd-net"))
+    assert uncertain.status == "UNKNOWN"
+    assert uncertain.cl_ord_id in (await service.store.read("acct")).holds
+    assert len(broker.place_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_duplicate_matching_symbol_rows_are_ambiguous_and_never_sent():
+    broker = FakeBroker()
+    broker.exchange_info = {
+        "symbols": [
+            {"symbol": "BTCUSDT", "status": "TRADING", "isSpotTradingAllowed": True},
+            {"symbol": "BTCUSDT", "status": "HALT", "isSpotTradingAllowed": True},
+        ]
+    }
+    port = BinanceSpotExchangePort(broker)
+
+    result = await port.place_order(command(), "qts-duplicate")
+
+    assert result.outcome == ExchangeOutcome.REJECTED
+    assert "SYMBOL_AMBIGUOUS:BTCUSDT" in result.reason
+    assert broker.place_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["false", "true", 0, 1, None])
+async def test_spot_permission_flag_must_be_boolean_true_when_present(flag):
+    broker = FakeBroker()
+    broker.exchange_info["symbols"][0]["isSpotTradingAllowed"] = flag
+    port = BinanceSpotExchangePort(broker)
+
+    result = await port.place_order(command(), "qts-flag")
+
+    assert result.outcome == ExchangeOutcome.REJECTED
+    assert "SPOT_TRADING" in result.reason
+    assert broker.place_calls == []
+
+
+@pytest.mark.asyncio
+async def test_missing_spot_permission_flag_stays_compatible():
+    broker = FakeBroker()
+    del broker.exchange_info["symbols"][0]["isSpotTradingAllowed"]
+    port = BinanceSpotExchangePort(broker)
+
+    result = await port.place_order(command(), "qts-flag-absent")
+
+    assert result.outcome == ExchangeOutcome.ACCEPTED
+    assert len(broker.place_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_single_target_row_is_valid_beside_other_symbols():
+    broker = FakeBroker()
+    target = dict(broker.exchange_info["symbols"][0])
+    broker.exchange_info = {
+        "symbols": [
+            {"symbol": "ETHUSDT", "status": "BREAK"},
+            target,
+        ]
+    }
+    port = BinanceSpotExchangePort(broker)
+
+    result = await port.place_order(command(), "qts-multi")
+
+    assert result.outcome == ExchangeOutcome.ACCEPTED
+    assert len(broker.place_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_symbol_comparison_uses_the_broker_normalisation():
+    broker = FakeBroker()
+    port = BinanceSpotExchangePort(broker)
+
+    result = await port.place_order(replace(command(), symbol="btc-usdt"), "qts-normalised")
+
+    assert result.outcome == ExchangeOutcome.ACCEPTED
+    assert len(broker.place_calls) == 1

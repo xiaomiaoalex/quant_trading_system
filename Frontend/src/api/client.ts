@@ -128,6 +128,35 @@ export class APIClient {
 // Create and export singleton instance
 export const apiClient = new APIClient()
 
+class PublicAPIClient extends APIClient {
+  public get<T>(url: string, config?: AxiosRequestConfig): Promise<T> {
+    return super.get<T>(url, config)
+  }
+}
+
+const publicApiClient = new PublicAPIClient()
+
+export function apiGet<T>(url: string, config?: AxiosRequestConfig): Promise<T> {
+  return publicApiClient.get<T>(url, config)
+}
+
+export async function apiGetValidated<T>(
+  url: string,
+  schema: {
+    safeParse: (
+      value: unknown,
+    ) => { success: boolean; data?: T; error?: { errors: Array<{ message: string }> } },
+  },
+  config?: AxiosRequestConfig,
+): Promise<T> {
+  const raw = await apiGet<unknown>(url, config)
+  const parsed = schema.safeParse(raw)
+  if (!parsed.success) {
+    throw new Error(`Contract validation failed for ${url}: ${parsed.error?.errors.map((item) => item.message).join(', ') ?? 'unknown'}`)
+  }
+  return parsed.data as T
+}
+
 // Helper to check if error is an APIError
 export function isAPIError(error: unknown): error is APIError {
   return typeof error === 'object' && error !== null && 'code' in error && 'message' in error

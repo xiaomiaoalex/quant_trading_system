@@ -6,7 +6,7 @@ import type {
   ResearchBacktestRun,
   ResearchDatasetSummary,
 } from '@/types'
-import { formatCoverageMs, formatRunTimestamp } from '@/utils/researchBacktest'
+import { formatCoverageMs, formatRunTimestamp, runDatasetIds } from '@/utils/researchBacktest'
 
 interface ResearchBacktestReportProps {
   run: ResearchBacktestRun
@@ -258,6 +258,25 @@ export function ResearchBacktestReport({ run, datasetCatalog = [] }: ResearchBac
 
       {report && (
         <div className="space-y-4">
+          <Section title="冻结输入">
+            <dl className="grid gap-3 md:grid-cols-2">
+              <Field label="dataset_ids" value={runDatasetIds(run).join(', ') || '-'} mono />
+              <Field
+                label="strategy.module_path"
+                value={
+                  run.manifest?.strategy && typeof run.manifest.strategy === 'object'
+                    ? text((run.manifest.strategy as Record<string, unknown>).module_path)
+                    : '-'
+                }
+                mono
+              />
+              <Field label="initial_cash" value={report.costs.initial_cash} />
+              <Field label="fee_bps" value={report.costs.fee_bps} />
+              <Field label="slippage_bps" value={report.costs.slippage_bps} />
+              <Field label="manifest_hash" value={report.runtime.manifest_hash} mono />
+            </dl>
+          </Section>
+
           <Section title="数据集身份与月覆盖">
             <DatasetCards report={report} catalogById={catalogById} />
           </Section>

@@ -57,9 +57,15 @@ export interface AssetRiskView {
   available: string
 }
 
+export interface BalanceDifference {
+  internal: string
+  venue: string
+  difference: string
+}
+
 export interface AccountRiskView {
   account_id: string
-  status: 'RECOVERING' | 'READY' | 'BLOCKED'
+  status: 'RECOVERING' | 'READY' | 'BLOCKED' | string
   account_version: number
   generation: number
   checked_at_ms: number | null
@@ -67,6 +73,8 @@ export interface AccountRiskView {
   assets: Record<string, AssetRiskView>
   positions: Record<string, string>
   valuation_complete: boolean
+  venue_balances?: Record<string, string>
+  balance_differences?: Record<string, BalanceDifference>
 }
 
 export interface TradingMetrics {

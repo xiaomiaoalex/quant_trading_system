@@ -15,6 +15,9 @@ import {
 } from '@/utils/researchBacktest'
 
 interface ResearchBacktestFormProps {
+  datasetId?: string | null
+  onDatasetChange?: (datasetId: string) => void
+
   datasets: ResearchDatasetSummary[]
   strategies: ResearchStrategySummary[]
   datasetsLoading: boolean
@@ -42,8 +45,18 @@ export function ResearchBacktestForm({
   submitError,
   onSubmit,
   initialDatasetId,
+  datasetId: controlledDatasetId,
+  onDatasetChange,
 }: ResearchBacktestFormProps) {
-  const [datasetId, setDatasetId] = useState(initialDatasetId ?? '')
+  const [localDatasetId, setLocalDatasetId] = useState(initialDatasetId ?? '')
+  const datasetId = controlledDatasetId ?? localDatasetId
+  const setDatasetId = (next: string) => {
+    if (onDatasetChange) {
+      onDatasetChange(next)
+      return
+    }
+    setLocalDatasetId(next)
+  }
   const [modulePath, setModulePath] = useState('')
   const [initialCash, setInitialCash] = useState(DEFAULT_INITIAL_CASH)
   const [feeBps, setFeeBps] = useState(DEFAULT_FEE_BPS)
@@ -257,7 +270,7 @@ export function ResearchBacktestForm({
 
       {submitError && (
         <div className="rounded border border-red-900/50 bg-red-950/20 p-2 text-sm text-red-300">
-          提交失败：{submitError}
+          写入结果未确认：{submitError}。请先刷新运行列表查询，不要重复提交。
         </div>
       )}
 

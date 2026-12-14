@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
 import { ResearchDatasetCatalog } from '@/components/research/ResearchDatasetCatalog'
 import type { ResearchDatasetSummary } from '@/types'
 
@@ -33,6 +34,10 @@ function createDataset(overrides: Partial<ResearchDatasetSummary> = {}): Researc
   }
 }
 
+function renderCatalog(ui: React.ReactElement) {
+  return render(<MemoryRouter>{ui}</MemoryRouter>)
+}
+
 const baseProps = {
   isLoading: false,
   isError: false,
@@ -42,20 +47,20 @@ const baseProps = {
 
 describe('ResearchDatasetCatalog', () => {
   it('renders the loading state', () => {
-    render(<ResearchDatasetCatalog {...baseProps} datasets={[]} isLoading />)
+    renderCatalog(<ResearchDatasetCatalog {...baseProps} datasets={[]} isLoading />)
 
     expect(screen.getByText('Loading Research datasets...')).toBeInTheDocument()
   })
 
   it('renders the empty state', () => {
-    render(<ResearchDatasetCatalog {...baseProps} datasets={[]} />)
+    renderCatalog(<ResearchDatasetCatalog {...baseProps} datasets={[]} />)
 
     expect(screen.getByText('暂无 Research 数据集')).toBeInTheDocument()
   })
 
   it('renders the error state and retries', () => {
     const onRetry = vi.fn()
-    render(
+    renderCatalog(
       <ResearchDatasetCatalog
         {...baseProps}
         datasets={[]}
@@ -71,7 +76,7 @@ describe('ResearchDatasetCatalog', () => {
   })
 
   it('marks official eligibility and explains ineligible datasets', () => {
-    render(
+    renderCatalog(
       <ResearchDatasetCatalog
         {...baseProps}
         datasets={[
@@ -103,7 +108,7 @@ describe('ResearchDatasetCatalog', () => {
   })
 
   it('shows a stale warning when cached data is present but refresh failed', () => {
-    render(
+    renderCatalog(
       <ResearchDatasetCatalog
         {...baseProps}
         datasets={[createDataset()]}

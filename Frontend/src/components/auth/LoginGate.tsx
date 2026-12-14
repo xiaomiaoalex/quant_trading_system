@@ -1,10 +1,13 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { authAPI } from '@/api'
 import { isAPIError } from '@/api/client'
+import { consoleFoundationKeys } from '@/hooks/useConsoleFoundation'
 
 type State = 'checking' | 'authenticated' | 'login' | 'unavailable'
 
 export function LoginGate({ children }: { children: ReactNode }) {
+  const queryClient = useQueryClient()
   const [state, setState] = useState<State>('checking')
   const [username, setUsername] = useState('owner')
   const [password, setPassword] = useState('')
@@ -19,6 +22,7 @@ export function LoginGate({ children }: { children: ReactNode }) {
       setState('authenticated')
     } catch (exc) {
       if (isAPIError(exc) && exc.code === 'HTTP_401') {
+        queryClient.clear()
         setState('login')
       } else {
         setError(isAPIError(exc) ? exc.message : 'Unable to verify the session.')
@@ -29,7 +33,7 @@ export function LoginGate({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void check()
-  }, [])
+  }, [queryClient])
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
@@ -38,6 +42,7 @@ export function LoginGate({ children }: { children: ReactNode }) {
     try {
       await authAPI.login(username, password)
       setPassword('')
+      queryClient.removeQueries({ queryKey: consoleFoundationKeys.all, exact: false })
       setState('authenticated')
     } catch (exc) {
       setError(isAPIError(exc) ? exc.message : 'Login failed.')

@@ -23,8 +23,10 @@ from trader.trading.models import (
     OrderObservation,
     PlaceOrderCommand,
     ReconcileSnapshot,
+    TradingError,
     VenueOrder,
 )
+from trader.trading.order_spec import validate_order_command
 
 _STATUS_MAP = {
     OrderStatus.PENDING: "OPEN",
@@ -53,6 +55,10 @@ def _status(value: Any) -> str:
         "CANCELLED": "CANCELLED",
         "REJECTED": "REJECTED",
     }.get(text, "OPEN")
+
+
+def _normalize_symbol(symbol: Any) -> str:
+    return str(symbol).upper().replace("-", "").replace("/", "")
 
 
 def _network_failure(exc: Exception) -> bool:
@@ -92,32 +98,54 @@ class BinanceSpotExchangePort:
 
     def __init__(self, broker):
         self.broker = broker
-        self._rules: dict[str, SymbolRules] = {}
 
     async def symbol_rules(self, symbol: str) -> SymbolRules:
-        cached = self._rules.get(symbol)
-        if cached is not None:
-            return cached
+        """Read live rules for exactly ``symbol`` on every placement."""
         info = await self.broker.get_exchange_info(symbol=symbol)
-        symbols = info.get("symbols") or []
-        data = symbols[0] if symbols else {}
+        target = _normalize_symbol(symbol)
+        matches = [
+            item
+            for item in (info or {}).get("symbols") or []
+            if isinstance(item, dict) and _normalize_symbol(item.get("symbol", "")) == target
+        ]
+        if not matches:
+            raise TradingError(f"SYMBOL_NOT_FOUND:{target}")
+        if len(matches) > 1:
+            raise TradingError(f"SYMBOL_AMBIGUOUS:{target}")
+        data = matches[0]
+        status = data.get("status")
+        if not isinstance(status, str) or status != "TRADING":
+            detail = status if isinstance(status, str) and status else "UNKNOWN"
+            raise TradingError(f"SYMBOL_NOT_TRADING:{detail}")
+        if "isSpotTradingAllowed" in data:
+            allowed = data["isSpotTradingAllowed"]
+            if allowed is not True:
+                if allowed is False:
+                    raise TradingError("SPOT_TRADING_NOT_ALLOWED")
+                raise TradingError(f"SPOT_TRADING_ALLOWED_FLAG_INVALID:{allowed!r}")
         filters = {
             item.get("filterType"): item
             for item in data.get("filters", [])
             if isinstance(item, dict)
         }
-        rules = SymbolRules(
+        return SymbolRules(
             step_size=Decimal(str(filters.get("LOT_SIZE", {}).get("stepSize", "0") or "0")),
             tick_size=Decimal(str(filters.get("PRICE_FILTER", {}).get("tickSize", "0") or "0")),
             min_notional=Decimal(str(filters.get("NOTIONAL", {}).get("minNotional", "0") or "0")),
             quote_precision=int(data.get("quoteAssetPrecision") or data.get("quotePrecision") or 8),
         )
-        self._rules[symbol] = rules
-        return rules
 
     async def place_order(self, command: PlaceOrderCommand, cl_ord_id: str) -> ExchangeOrderResult:
+        # The adapter never infers an order type or price semantics: an
+        # unsupported specification is refused before any venue IO.
+        try:
+            validate_order_command(command)
+        except TradingError as exc:
+            return ExchangeOrderResult(ExchangeOutcome.REJECTED, reason=str(exc))
         try:
             rules = await self.symbol_rules(command.symbol)
+        except TradingError as exc:
+            return ExchangeOrderResult(ExchangeOutcome.REJECTED, reason=str(exc))
         except Exception as exc:
             if _network_failure(exc):
                 return ExchangeOrderResult(ExchangeOutcome.UNKNOWN, reason=str(exc))
@@ -337,6 +365,13 @@ class BinanceSpotSnapshotProvider:
 
         def adoptable(order, symbol: str) -> VenueOrder:
             base_asset, quote_asset = assets[symbol]
+            # Recovery rebuilds the reservation from this price, so the venue's
+            # limit price wins: an order that has not filled yet reports its
+            # average fill price as zero while its funds are already locked.
+            limit_price = Decimal(str(getattr(order, "limit_price", 0) or 0))
+            reference_price = (
+                limit_price if limit_price > 0 else Decimal(str(order.average_price or 0))
+            )
             return VenueOrder(
                 cl_ord_id=order.cl_ord_id,
                 broker_order_id=order.broker_order_id,
@@ -344,7 +379,7 @@ class BinanceSpotSnapshotProvider:
                 side=str(getattr(order.side, "value", order.side)).upper(),
                 order_type=str(getattr(order.order_type, "value", order.order_type)).upper(),
                 qty=Decimal(str(order.qty)),
-                price=Decimal(str(order.average_price or 0)),
+                price=reference_price,
                 filled_qty=Decimal(str(order.filled_qty)),
                 status=_status(order.status),
                 created_at_ms=int(order.created_at.timestamp() * 1000),
@@ -468,16 +503,23 @@ class BinanceSpotSnapshotProvider:
         trades: list[dict] = []
         from_id = None
         for _ in range(self.max_pages):
-            page = await self.broker.get_my_trades(
+            raw_page = await self.broker.get_my_trades(
                 symbol,
                 start_time_ms=start_time_ms,
                 from_id=from_id,
                 limit=self.page_limit,
             )
+            # Some sandbox endpoints return the retained history even when a
+            # start time is supplied. Trades before the requested window are
+            # already represented by the opening balances and must not be
+            # replayed into a fresh local ledger.
+            page = [trade for trade in raw_page if int(trade.get("time", 0) or 0) >= start_time_ms]
             trades.extend(page)
-            if len(page) < self.page_limit:
+            if len(raw_page) < self.page_limit:
                 return trades, True
-            from_id = int(page[-1].get("id", 0)) + 1
+            if not raw_page:
+                return trades, False
+            from_id = int(raw_page[-1].get("id", 0)) + 1
         return trades, False
 
     async def _orders(self, symbol: str, now: int) -> tuple[list, bool]:

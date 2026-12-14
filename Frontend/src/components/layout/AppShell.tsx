@@ -1,8 +1,10 @@
 import { useState, useCallback, useEffect, type ReactNode } from 'react'
+import { useLocation } from 'react-router-dom'
 import { Sidebar } from './Sidebar'
 import { Topbar } from './Topbar'
 import { GlobalStatusRibbon } from './GlobalStatusRibbon'
 import { ErrorBoundary } from './ErrorBoundary'
+import type { LegacyRedirectState } from '@/routes'
 
 interface AppShellProps {
   children: ReactNode
@@ -34,6 +36,8 @@ export function AppShell({ children }: AppShellProps) {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(getInitialCollapsed)
   const [mobileOpen, setMobileOpen] = useState(false)
   const isMobile = useMobile()
+  const location = useLocation()
+  const migration = location.state as LegacyRedirectState | null
 
   const toggleSidebar = useCallback(() => {
     if (isMobile) {
@@ -67,6 +71,15 @@ export function AppShell({ children }: AppShellProps) {
           isMobile ? 'ml-0' : sidebarCollapsed ? 'ml-16' : 'ml-64'
         }`}
       >
+        {migration?.migratedFrom && (
+          <div
+            role="status"
+            className="border-b border-blue-900/50 bg-blue-950/30 px-4 py-2 text-xs text-blue-200"
+          >
+            旧入口 <span className="font-mono">{migration.migratedFrom}</span> 已迁移到当前页面：
+            {migration.migrationReason}
+          </div>
+        )}
         <ErrorBoundary>
           {children}
         </ErrorBoundary>

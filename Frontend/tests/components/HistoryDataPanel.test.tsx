@@ -104,7 +104,22 @@ describe('HistoryDataPanel', () => {
     )
   })
 
-  it('creates one job per selected symbol', async () => {
+  it('does not create duplicate jobs when the download button is clicked twice', async () => {
+    vi.mocked(researchAPI.createHistoryJob).mockResolvedValue(createJob())
+
+    renderPanel()
+
+    const download = screen.getByRole('button', { name: '下载' })
+    await userEvent.click(download)
+    await waitFor(() => {
+      expect(vi.mocked(researchAPI.createHistoryJob)).toHaveBeenCalledTimes(2)
+    })
+    await userEvent.click(download)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(vi.mocked(researchAPI.createHistoryJob)).toHaveBeenCalledTimes(2)
+  })
+
+  it('creates one job per selected symbol, constrained to Binance Vision Spot 1m', async () => {
     vi.mocked(researchAPI.createHistoryJob).mockResolvedValue(createJob())
 
     renderPanel()
@@ -114,8 +129,34 @@ describe('HistoryDataPanel', () => {
     await waitFor(() => {
       expect(vi.mocked(researchAPI.createHistoryJob).mock.calls.length).toBe(2)
     })
-    const symbols = vi.mocked(researchAPI.createHistoryJob).mock.calls.map(call => call[0].symbol)
-    expect(symbols).toEqual(['BTCUSDT', 'ETHUSDT'])
+    expect(vi.mocked(researchAPI.createHistoryJob).mock.calls.map(call => call[0])).toEqual([
+      {
+        symbol: 'BTCUSDT',
+        month: '2026-09',
+        source: 'binance_vision',
+        market: 'spot',
+        interval: '1m',
+      },
+      {
+        symbol: 'ETHUSDT',
+        month: '2026-09',
+        source: 'binance_vision',
+        market: 'spot',
+        interval: '1m',
+      },
+    ])
+  })
+
+  it('rejects a future or current month before calling the API', async () => {
+    renderPanel()
+
+    const monthInput = screen.getByLabelText('Archive month')
+    await userEvent.clear(monthInput)
+    await userEvent.type(monthInput, '2999-12')
+    await userEvent.click(screen.getByRole('button', { name: '下载' }))
+
+    expect(await screen.findByText(/月份必须是已结束的完整自然月/)).toBeInTheDocument()
+    expect(vi.mocked(researchAPI.createHistoryJob)).not.toHaveBeenCalled()
   })
 
   it('rejects an invalid month before calling the API', async () => {
@@ -160,6 +201,25 @@ describe('HistoryDataPanel', () => {
     await waitFor(() => {
       expect(screen.getByText(/归档不存在/)).toBeInTheDocument()
     })
+  })
+
+  it('shows dataset publication status independently from persistence and eligibility', async () => {
+    vi.mocked(researchAPI.listHistoryDatasets).mockResolvedValue([
+      createDataset({ dataset_id: 'hds_pending', status: 'PENDING' }),
+      createDataset({
+        dataset_id: 'hds_failed',
+        status: 'FAILED',
+        persistence_ok: false,
+        backtest_eligible: false,
+      }),
+    ])
+
+    renderPanel()
+
+    expect(await screen.findByText('待发布')).toBeInTheDocument()
+    expect(screen.getByText('发布失败')).toBeInTheDocument()
+    expect(screen.getByText('未持久化')).toBeInTheDocument()
+    expect(screen.getByText('数据未完整')).toBeInTheDocument()
   })
 
   it('exposes the dataset for backtest only when it is eligible', async () => {

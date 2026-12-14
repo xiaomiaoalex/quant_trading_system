@@ -82,7 +82,8 @@ class PrivateTradingSession:
     async def _finish_ready(self):
         await self._on_ready()
         view = await self.service.risk_view(self.account_id)
-        if not view.ready:
+        manual_block_only = view.status == "BLOCKED" and view.reasons == ("NEW_RISK_BLOCKED",)
+        if not view.ready and not manual_block_only:
             raise NotReady("PRIVATE_RECOVERY_ACCOUNT_BLOCKED: " + ",".join(view.reasons))
 
     async def _loss(self, generation, reason):
@@ -178,6 +179,20 @@ class PrivateTradingSession:
                 replace(last, stream_healthy=True),
                 proof,
             )
+            if proof is not None:
+                # Persist the reviewable coverage fact in the same account
+                # aggregate the health/metrics readers already consult. A
+                # socket state or local receive time can never populate this.
+                async with self.service.store.transaction(self.account_id) as state:
+                    state.reconciliation["coverage"] = {
+                        "source": proof.source,
+                        "generation": proof.stream_generation,
+                        "connected_from": proof.connected_from,
+                        "covered_through": proof.covered_through,
+                        "buffered_through": proof.buffered_through,
+                        "contiguous": proof.contiguous,
+                        "recorded_at_ms": await self._now(),
+                    }
         except NotReady as exc:
             self.last_reason = str(exc)
             return False

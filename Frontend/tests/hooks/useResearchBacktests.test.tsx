@@ -237,13 +237,13 @@ describe('useSubmitResearchBacktest / useRetryResearchBacktest', () => {
       },
     }
 
-    let submitted: ResearchBacktestRun | null = null
+    let submitted: { kind: string; value?: ResearchBacktestRun } = { kind: 'unknown' }
     await act(async () => {
       submitted = await result.current.submit(request)
     })
 
     expect(vi.mocked(researchAPI.createResearchBacktest)).toHaveBeenCalledWith(request)
-    expect(submitted).toEqual(created)
+    expect(submitted).toEqual({ kind: 'confirmed', value: created })
   })
 
   it('returns retry failure and exposes the API error', async () => {
@@ -256,12 +256,12 @@ describe('useSubmitResearchBacktest / useRetryResearchBacktest', () => {
       wrapper: createWrapper(),
     })
 
-    let retried: ResearchBacktestRun | null = createRun()
+    let retried: { kind: string; error?: string } = { kind: 'confirmed' }
     await act(async () => {
       retried = await result.current.retry('bt_1')
     })
 
-    expect(retried).toBeNull()
+    expect(retried.kind).toBe('failed')
     await waitFor(() => {
       expect(result.current.error).toContain('HTTP_409')
     })
