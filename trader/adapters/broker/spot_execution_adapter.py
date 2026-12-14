@@ -57,6 +57,10 @@ def _status(value: Any) -> str:
     }.get(text, "OPEN")
 
 
+def _normalize_symbol(symbol: Any) -> str:
+    return str(symbol).upper().replace("-", "").replace("/", "")
+
+
 def _network_failure(exc: Exception) -> bool:
     return isinstance(
         exc,
@@ -94,28 +98,42 @@ class BinanceSpotExchangePort:
 
     def __init__(self, broker):
         self.broker = broker
-        self._rules: dict[str, SymbolRules] = {}
 
     async def symbol_rules(self, symbol: str) -> SymbolRules:
-        cached = self._rules.get(symbol)
-        if cached is not None:
-            return cached
+        """Read live rules for exactly ``symbol`` on every placement."""
         info = await self.broker.get_exchange_info(symbol=symbol)
-        symbols = info.get("symbols") or []
-        data = symbols[0] if symbols else {}
+        target = _normalize_symbol(symbol)
+        matches = [
+            item
+            for item in (info or {}).get("symbols") or []
+            if isinstance(item, dict) and _normalize_symbol(item.get("symbol", "")) == target
+        ]
+        if not matches:
+            raise TradingError(f"SYMBOL_NOT_FOUND:{target}")
+        if len(matches) > 1:
+            raise TradingError(f"SYMBOL_AMBIGUOUS:{target}")
+        data = matches[0]
+        status = data.get("status")
+        if not isinstance(status, str) or status != "TRADING":
+            detail = status if isinstance(status, str) and status else "UNKNOWN"
+            raise TradingError(f"SYMBOL_NOT_TRADING:{detail}")
+        if "isSpotTradingAllowed" in data:
+            allowed = data["isSpotTradingAllowed"]
+            if allowed is not True:
+                if allowed is False:
+                    raise TradingError("SPOT_TRADING_NOT_ALLOWED")
+                raise TradingError(f"SPOT_TRADING_ALLOWED_FLAG_INVALID:{allowed!r}")
         filters = {
             item.get("filterType"): item
             for item in data.get("filters", [])
             if isinstance(item, dict)
         }
-        rules = SymbolRules(
+        return SymbolRules(
             step_size=Decimal(str(filters.get("LOT_SIZE", {}).get("stepSize", "0") or "0")),
             tick_size=Decimal(str(filters.get("PRICE_FILTER", {}).get("tickSize", "0") or "0")),
             min_notional=Decimal(str(filters.get("NOTIONAL", {}).get("minNotional", "0") or "0")),
             quote_precision=int(data.get("quoteAssetPrecision") or data.get("quotePrecision") or 8),
         )
-        self._rules[symbol] = rules
-        return rules
 
     async def place_order(self, command: PlaceOrderCommand, cl_ord_id: str) -> ExchangeOrderResult:
         # The adapter never infers an order type or price semantics: an
@@ -126,6 +144,8 @@ class BinanceSpotExchangePort:
             return ExchangeOrderResult(ExchangeOutcome.REJECTED, reason=str(exc))
         try:
             rules = await self.symbol_rules(command.symbol)
+        except TradingError as exc:
+            return ExchangeOrderResult(ExchangeOutcome.REJECTED, reason=str(exc))
         except Exception as exc:
             if _network_failure(exc):
                 return ExchangeOrderResult(ExchangeOutcome.UNKNOWN, reason=str(exc))

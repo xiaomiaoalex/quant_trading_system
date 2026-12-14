@@ -82,7 +82,8 @@ class PrivateTradingSession:
     async def _finish_ready(self):
         await self._on_ready()
         view = await self.service.risk_view(self.account_id)
-        if not view.ready:
+        manual_block_only = view.status == "BLOCKED" and view.reasons == ("NEW_RISK_BLOCKED",)
+        if not view.ready and not manual_block_only:
             raise NotReady("PRIVATE_RECOVERY_ACCOUNT_BLOCKED: " + ",".join(view.reasons))
 
     async def _loss(self, generation, reason):

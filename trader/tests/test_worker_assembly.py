@@ -1,9 +1,11 @@
 """Execution-entrypoint wiring with fake streams, clocks and strategies; no network."""
 
+import asyncio
 from dataclasses import replace
 
 import pytest
 
+from trader.core.application.ports import BrokerBusinessError, BrokerNetworkError
 from trader.core.application.strategy_protocol import MarketDataType
 from trader.runtime.trading_worker_main import build_runtime
 from trader.tests.test_trading_runtime import snapshot, start_runtime
@@ -127,6 +129,111 @@ def session_factory(*, covered):
         )
 
     return factory
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["stream", "timeout", "snapshot"])
+@pytest.mark.parametrize("covered", [True, False])
+async def test_private_startup_disconnect_waits_for_proven_realignment(failure, covered):
+    from trader.tests.test_private_trading_session import FakeStream
+
+    streams = []
+    snapshots = []
+    realigned = asyncio.Event()
+    retry_allowed = asyncio.Event()
+
+    class InterruptedStream(FakeStream):
+        async def start(self):
+            if failure == "stream" and len(streams) == 1:
+                raise ConnectionResetError("reset during subscription")
+            if failure == "timeout" and len(streams) == 1:
+                raise TimeoutError("subscription timed out")
+            await super().start()
+
+    def new_stream():
+        stream = InterruptedStream()
+        streams.append(stream)
+        return stream
+
+    async def read_snapshot(account_id):
+        snapshots.append(account_id)
+        if failure == "snapshot" and len(snapshots) == 1:
+            raise BrokerNetworkError("interrupted snapshot")
+        return snapshot()
+
+    def session_for(runtime):
+        session = session_factory(covered=covered)(runtime)
+        session.stream_factory = new_stream
+        return session
+
+    worker = build(
+        private_session_factory=session_for,
+        snapshot_provider=read_snapshot,
+        reconcile_interval_seconds=0.01,
+    )
+    update = worker._update_session_readiness
+
+    async def observe_recovery():
+        await update()
+        if len(streams) == 2:
+            realigned.set()
+
+    worker._update_session_readiness = observe_recovery
+    validate = worker._validate_lease_for_work
+
+    async def wait_for_retry():
+        await retry_allowed.wait()
+        return await validate()
+
+    worker._validate_lease_for_work = wait_for_retry
+    try:
+        assert not await worker.start()
+        lease_token = worker.lease_token
+        assert lease_token is not None and worker.started and not worker.strategy_start_allowed
+        state = await worker.store.read("acct")
+        assert not state.control["runtime"]["ready"]
+        assert not state.reconciliation["stream_healthy"]
+        reason = (
+            "PRIVATE_RECOVERY_FAILED" if failure == "snapshot" else "PRIVATE_STREAM_START_FAILED"
+        )
+        assert reason in (await worker.readiness())["reasons"]
+        with pytest.raises(NotReady):
+            await worker.place(command())
+        assert worker.exchange.placed == []
+        retry_allowed.set()
+        await asyncio.wait_for(realigned.wait(), timeout=2)
+        assert worker.lease_token == lease_token
+        assert streams[0] is not streams[1]
+        assert len(snapshots) == (3 if failure == "snapshot" else 2)
+        assert worker.strategy_start_allowed is covered
+        assert (await worker.readiness())["ready"] is covered
+        if not covered:
+            assert "PRIVATE_STREAM_COVERAGE_UNPROVEN" in worker.last_reasons
+        assert worker.exchange.placed == []
+    finally:
+        await worker.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "interval"),
+    [(BrokerBusinessError, 20), (ConnectionResetError, 20), (BrokerNetworkError, 0)],
+)
+async def test_private_startup_propagates_other_failures_or_missing_retry_loop(error, interval):
+    async def refused(account_id):
+        raise error("snapshot unavailable")
+
+    worker = build(
+        private_session_factory=session_factory(covered=True),
+        snapshot_provider=refused,
+        reconcile_interval_seconds=interval,
+    )
+    try:
+        with pytest.raises(error):
+            await worker.start()
+        assert not worker.strategy_start_allowed
+    finally:
+        await worker.stop()
 
 
 @pytest.mark.asyncio

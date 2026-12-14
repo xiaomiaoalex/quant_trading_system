@@ -89,6 +89,7 @@ export type ConsoleRuntimeFacts = z.infer<typeof ConsoleRuntimeFactsSchema>
 export type AccountRiskViewContract = z.infer<typeof AccountRiskViewSchema>
 export type TradingHealth = z.infer<typeof TradingHealthSchema>
 export type RuntimeObservation = z.infer<typeof RuntimeObservationSchema>
+export type ExecutionStrategyIdentity = z.infer<typeof ExecutionStrategyIdentitySchema>
 
 export const OBSERVATION_MAX_AGE_MS = 30_000
 

@@ -17,6 +17,7 @@ from dataclasses import asdict, is_dataclass
 from decimal import Decimal
 from typing import Any, Awaitable, Callable
 
+from trader.core.application.ports import BrokerNetworkError
 from trader.trading.models import (
     CommandReceipt,
     ExchangeOrderResult,
@@ -225,6 +226,18 @@ class TradingRuntime:
                     await self.private_session.align()
             except NotReady as exc:
                 await self.block(str(exc))
+            except (BrokerNetworkError, ConnectionError, TimeoutError) as exc:
+                reason = getattr(self.private_session, "last_reason", "")
+                stream_lost = reason == "PRIVATE_STREAM_START_FAILED"
+                recovery_lost = reason == "PRIVATE_RECOVERY_FAILED" and isinstance(
+                    exc, BrokerNetworkError
+                )
+                if self.reconcile_interval_seconds <= 0 or not (stream_lost or recovery_lost):
+                    raise
+                logger.warning("Private startup deferred: %s (%s)", reason, type(exc).__name__)
+                await self.block(reason)
+                self.stages.append("blocked")
+                return False
             await self._update_session_readiness()
             self.ready, self.last_reasons = self._with_dr(self.ready, list(self.last_reasons))
             if not self.ready:

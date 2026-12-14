@@ -364,6 +364,7 @@ class BinanceSpotDemoBroker(BrokerPort):
 
         last_error: Optional[Exception] = None
         did_resync_for_1021 = False
+        order_write = endpoint == "/v3/order" and method in {"POST", "DELETE"}
 
         for attempt in range(1, self._config.max_retries + 1):
             proxy = self._resolve_proxy()
@@ -400,6 +401,14 @@ class BinanceSpotDemoBroker(BrokerPort):
                     if resp.status >= 400:
                         msg = data.get("msg", str(data))
                         code = data.get("code")
+                        if order_write and (
+                            resp.status >= 500
+                            or resp.status == 408
+                            or str(code) in {"-1006", "-1007"}
+                        ):
+                            raise BrokerNetworkError(
+                                f"{method} {endpoint} outcome unknown: status={resp.status}, code={code}"
+                            )
                         if signed and str(code) == "-1021" and not did_resync_for_1021:
                             did_resync_for_1021 = True
                             await self._refresh_time_offset()
@@ -411,10 +420,14 @@ class BinanceSpotDemoBroker(BrokerPort):
 
                     return data
 
-            except BrokerBusinessError:
+            except (BrokerBusinessError, BrokerNetworkError):
                 raise
             except Exception as exc:
                 self._proxy_failover.report_failure(proxy, hard=is_proxy_failure(exc, proxy))
+                if order_write:
+                    raise BrokerNetworkError(
+                        f"{method} {endpoint} outcome unknown: {type(exc).__name__}"
+                    ) from None
                 last_error = exc
                 if attempt >= self._config.max_retries:
                     break

@@ -7,7 +7,7 @@ import pytest
 
 from trader.adapters.binance.stream_base import StreamEvent, StreamState
 from trader.tests.test_trading_service import Clock, bootstrap, command, make_service
-from trader.trading.models import Execution, OrderObservation, ReconcileSnapshot
+from trader.trading.models import Execution, NotReady, OrderObservation, ReconcileSnapshot
 from trader.trading.private_session import PrivateTradingSession
 from trader.trading.recovery import RecoveryCoverage
 
@@ -222,6 +222,51 @@ async def test_periodic_alignment_keeps_the_same_continuous_connection():
     assert await session.start()
     assert await session.align()
     assert len(streams) == 1
+
+
+@pytest.mark.asyncio
+async def test_manual_risk_block_keeps_alignment_and_incoming_fills_live():
+    session, service, streams, raw = await setup_session()
+    assert await session.start()
+    await service.control("block", "acct", "BLOCK_NEW_RISK")
+    assert await session.align()
+    assert session.ready
+    view = await service.risk_view("acct")
+    assert not view.ready
+    assert view.reasons == ("NEW_RISK_BLOCKED",)
+    with pytest.raises(NotReady, match="NEW_RISK_BLOCKED"):
+        await service.place(command(command_id="denied"))
+    await streams[0].emit(streams[0].fills, raw)
+    await streams[0].emit(streams[0].fills, raw)
+    state = await service.store.read("acct")
+    assert len(state.executions) == 1
+    assert state.balances["BTC"] == Decimal("0.5")
+    assert state.reconciliation["stream_healthy"]
+    assert not (await service.risk_view("acct")).ready
+    await service.control("resume", "acct", "RESUME_NEW_RISK")
+    assert (await service.risk_view("acct")).ready
+
+
+@pytest.mark.asyncio
+async def test_manual_risk_block_cannot_mask_stale_snapshot_during_alignment():
+    session, service, _, _ = await setup_session()
+    assert await session.start()
+    await service.control("block", "acct", "BLOCK_NEW_RISK")
+    snapshot = session.snapshot_provider
+
+    async def delayed_snapshot(account_id):
+        result = await snapshot(account_id)
+        service.clock.now += service.policy.max_reconciliation_age_ms + 1
+        return result
+
+    session.snapshot_provider = delayed_snapshot
+    assert not await session.align()
+    assert not session.ready
+    assert "ACCOUNT_SNAPSHOT_STALE" in session.last_reason
+    await service.control("resume", "acct", "RESUME_NEW_RISK")
+    view = await service.risk_view("acct")
+    assert not view.ready
+    assert "PRIVATE_STREAM_UNHEALTHY" in view.reasons
 
 
 @pytest.mark.asyncio

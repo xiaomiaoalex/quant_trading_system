@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any, cast
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -10,6 +11,9 @@ from trader.adapters.broker.binance_spot_demo_broker import (
     BinanceSpotDemoBroker,
     BinanceSpotDemoBrokerConfig,
 )
+from trader.adapters.broker.spot_execution_adapter import BinanceSpotExchangePort
+from trader.tests.test_trading_service import bootstrap, command, make_service
+from trader.trading.models import ExchangeOutcome, NotReady
 
 
 class _FakeResponse:
@@ -195,3 +199,77 @@ async def test_signed_request_resyncs_on_1021_and_retries(monkeypatch: pytest.Mo
     expected_second = str(98_800 - broker._timestamp_safety_margin_ms)
     assert first_query["timestamp"] == [expected_first]
     assert second_query["timestamp"] == [expected_second]
+
+
+class _LostReply(_FakeResponse):
+    async def json(self) -> Any:
+        raise TimeoutError("lost response after send")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _LostReply(200, {}),
+        _FakeResponse(502, "upstream unavailable", "text/html"),
+        _FakeResponse(503, {"code": -1000}),
+        _FakeResponse(408, {}),
+        _FakeResponse(400, {"code": -1006}),
+        _FakeResponse(400, {"code": -1007}),
+    ],
+)
+async def test_ambiguous_order_write_keeps_hold_without_resending(monkeypatch, reply):
+    broker = _build_broker()
+    broker._connected = True
+    broker._time_offset_synced = True
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    rules = _FakeResponse(200, {"symbols": [{"symbol": "BTCUSDT", "status": "TRADING"}]})
+    rejected = _FakeResponse(400, {"code": -2010, "msg": "Duplicate order sent."})
+    session = _FakeSession([rules, reply, rejected])
+    broker._session = cast(Any, session)
+    service = make_service(exchange=BinanceSpotExchangePort(broker))
+    await bootstrap(service)
+    result = await service.place(command())
+    assert [request["method"] for request in session.calls] == ["GET", "POST"]
+    assert result.status == "UNKNOWN"
+    assert result.cl_ord_id in (await service.store.read("acct")).holds
+    assert not (await service.risk_view("acct")).ready
+    assert await service.place(command()) == result
+    with pytest.raises(NotReady, match="UNKNOWN_COMMAND_PENDING"):
+        await service.place(command(command_id="second"))
+    assert len(session.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_lost_cancel_is_unknown_but_reads_still_retry(monkeypatch):
+    broker = _build_broker()
+    broker._connected = True
+    broker._time_offset_synced = True
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    session = _FakeSession([_LostReply(200, {}), _LostReply(200, {}), _FakeResponse(200, [])])
+    broker._session = cast(Any, session)
+    result = await BinanceSpotExchangePort(broker).cancel_order(
+        "acct", "order", "cancel", "BTCUSDT"
+    )
+    assert result.outcome == ExchangeOutcome.UNKNOWN
+    assert await broker.get_open_orders() == []
+    assert [request["method"] for request in session.calls] == ["DELETE", "GET", "GET"]
+
+
+@pytest.mark.asyncio
+async def test_exchange_halt_rejection_fails_order_and_releases_hold_without_retry():
+    broker = _build_broker()
+    broker._connected = True
+    broker._time_offset_synced = True
+    rules = _FakeResponse(200, {"symbols": [{"symbol": "BTCUSDT", "status": "TRADING"}]})
+    halted = _FakeResponse(400, {"code": -2010, "msg": "Market is closed."})
+    session = _FakeSession([rules, halted])
+    broker._session = cast(Any, session)
+    service = make_service(exchange=BinanceSpotExchangePort(broker))
+    await bootstrap(service)
+    result = await service.place(command())
+    assert result.status == "FAILED"
+    assert result.order_status == "REJECTED"
+    assert "Market is closed." in result.error
+    assert not (await service.store.read("acct")).holds
+    assert [request["method"] for request in session.calls] == ["GET", "POST"]

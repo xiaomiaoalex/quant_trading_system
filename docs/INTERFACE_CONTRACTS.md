@@ -2790,6 +2790,12 @@ FeatureStore 严格模式（`FeatureStore(strict=True)`）：
 
 Binance 字段 `clientOrderId`、`orderId`、`executedQty` 只能在 `trader/adapters/broker/` 边界转换。
 
+**新单的实时交易所规则门禁（2026-12-11）**：
+
+- 每次 PLACE 发送前读取目标 `symbol` 的实时 `exchangeInfo`：返回中必须有唯一一行 symbol 与命令一致（按现有 broker 的 symbol 规范化：大写并去除 `-`、`/`），`status` 必须严格等于字面 `TRADING`（不折叠大小写或空白），`isSpotTradingAllowed` 缺省兼容、存在时必须为布尔 `true`。不得复用任何历史 `TRADING` 缓存；状态恢复 `TRADING` 只对之后的新命令生效。
+- 上述检查失败（非字面 `TRADING`、缺失状态、空或错配 symbol、重复匹配行、非布尔或非 `true` 的现货标志）时订单在本地未发送，返回 `REJECTED` 并携带可审计原因码（`SYMBOL_NOT_TRADING:<status>`、`SYMBOL_NOT_FOUND:<symbol>`、`SYMBOL_AMBIGUOUS:<symbol>`、`SPOT_TRADING_NOT_ALLOWED`、`SPOT_TRADING_ALLOWED_FLAG_INVALID:<value>`）；Execution 按 13.1 的 `REJECTED` 语义置 `FAILED` 并释放预约。
+- 该门禁只约束新单；查询与撤单不因此被阻断。读取 `exchangeInfo` 的网络失败仍按既有 `UNKNOWN` 处理并保留预约，不得记为交易所拒绝；已发送后的结果未知与交易所明确拒单的既有分类不变。
+
 ### 13.4 恢复对账
 
 `ReconcileSnapshot` 字段：`account_id`、`checked_at_ms`、`generation`、`balances`、`external_locked`、`open_orders`、`executions`、`marks`、`stream_healthy`、`complete`。
@@ -2857,6 +2863,7 @@ Binance 字段 `clientOrderId`、`orderId`、`executedQty` 只能在 `trader/ada
   `control.requests[command_id].reason` 重建与受理时相同的幂等身份；不得因省略 reason 触发
   `COMMAND_ID_REUSED_WITH_DIFFERENT_PARAMETERS` 而让命令永久停在 `QUEUED`。
 - `BLOCK_NEW_RISK` 只阻断新增风险，查询和撤单仍可用；`RESUME_NEW_RISK` 解除人工阻断，但不能覆盖对账、余额或未知订单差异。
+- 仅存在 `NEW_RISK_BLOCKED` 时，覆盖证明和快照校验通过的私有流仍接收成交与订单更新。私有流就绪不等于交易就绪：账户仍为 `BLOCKED`，直至 Execution 应用恢复命令且其他门禁全部满足。
 - `ALLOCATE` 与 `RESOLVE` 都是持久命令：控制面只做结构检查并落 `QUEUED`，执行面在账户事务中校验余额/证据后应用。
   划拨不改变账户总额，未划拨资产始终保留在 `UNALLOCATED`。
 

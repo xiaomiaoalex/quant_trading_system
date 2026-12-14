@@ -29,7 +29,8 @@
 | `QTS_INSTRUMENTS` | `{}` | 显式 symbol→`[base_asset, quote_asset]` JSON；启用策略时必填 |
 | `QTS_STRATEGY_WARMUP_EVENTS` | 0 | 部署侧预热长度下界；与插件声明 `warmup_events` 取较大者。0 表示“不额外加长”，不表示可跳过预热 |
 | `QTS_STRATEGY_WARMUP_INTERVAL` | 1m | 重新采集预热窗口所用的 Binance K 线周期 |
-| `QTS_MARKET_POLL_SECONDS` | 1 | 策略 ticker 轮询间隔，只有恢复就绪后才调用插件 |
+| `QTS_STRATEGY_MARKET_INTERVAL` | 同预热周期 | 策略读取的 K 线周期，应与回测及预热一致 |
+| `QTS_MARKET_POLL_SECONDS` | 1 | 已收盘 K 线轮询间隔，只有恢复就绪后才调用插件 |
 
 生成密码哈希：
 
@@ -110,9 +111,44 @@ $env:QTS_STRATEGY_WARMUP_EVENTS = "26"   # 至少覆盖最慢指标回看窗口
   `QTS_STRATEGY_WARMUP_INTERVAL` 回放已收盘 K 线（未完成 K 线不可见），预热不足、
   行情缺口或采集失败分别以 `STRATEGY_WARMUP_HISTORY_INCOMPLETE` /
   `STRATEGY_WARMUP_HISTORY_FAILED` 阻断。
-- 就绪响应与 `/health/trading` 暴露 `strategy_warmup_state`、
-  `strategy_warmup_reason`、`strategy_warmup_remaining`、`strategy_ready`；
-  预热失败即关闭新增风险。
+- 分离部署的 `/health/trading` 对应账户交易门禁。策略预热另查已认证的
+  `/v1/console/runtime-facts` 中的 `execution.strategy.warmup_state` 和
+  `strategy_ready`，不能仅凭健康检查成功判定策略已开始运行。
+
+### 2.1 官方 Spot Demo 短程功能验证
+
+仅用于独立开发测试进程。预览栈不装配执行器；正式 Demo 的 DR、告警和连续观察门禁仍须单独验证。
+指定专属 Demo 账户和独立 PG；中断后复用原库，先查旧租约、挂单、未决命令和成交，不能清库重来。
+
+1. **冻结研究输入**：选用官方合格数据集，记录 `run_id`、`manifest_hash`、数据来源、
+   策略源码哈希、参数和费用。研究筛选的 `admissible=false` 不代表部署准入。
+2. **先确认账户**：Execution 使用 `BINANCE_ENV=demo`、`QTS_DEPLOYMENT_ROLE=DEMO`、
+   `QTS_PRIVATE_STREAM_MODE=ws_api_signature`。先不挂策略，确认控制台、健康响应和执行租约属于
+   同一 Demo 账户。对账品种需覆盖所有非零资产的估值，策略仅订阅已核准的交易对。
+   运行观察的有效期为 30 秒；短程测试可将周期对账间隔设为 20 秒，为网络延迟留余量。
+   观察过期、租约无法确认或正在对账时，暂停新增风险，读取新事实，不能延长有效期冒充就绪。
+3. **分配预算**：通过 `POST /v1/trading/allocations` 显式划拨模拟资金至
+   `book:<策略模块路径>`。每次先查同一账户与资金簿，保存唯一命令 ID，等执行确认并核对
+   `/v1/trading/books`。准备仓位如有需要，单列人工部署 ID，不计为策略成交。
+4. **加载与运行**：按上面的启动配置固定模块、参数和部署 ID。核对 `status=current`、
+   `execution_environment=DEMO`、策略配置摘要、资金簿及预热状态；只等待自然信号。
+   按 `price_reference_id` 回查收盘 K 线，核对命令来源、订单终态以及
+   `GET /v1/executions?account_id=…&deployment_id=…`。按成交量、成交价和原币手续费复算，
+   区分整个资金簿的权益变化与本次部署的成交贡献。估值不完整时不得报收益。
+5. **交易和风控**：仅在确认全部活动订单属于本轮时测试批量撤单。检查
+   `BLOCK_NEW_RISK` 后拒绝新订单、既有订单仍可撤销，私有流继续入账。
+   核对每笔撤单终态、预约释放后，才对本轮的人工阻断提交 `RESUME_NEW_RISK`。
+   恢复命令经 Execution 确认后，等账户、覆盖证明和运行状态均恢复，再继续。
+6. **网络异常与收尾**：订单写请求断线、超时、HTTP 5xx 或交易所 `-1006` / `-1007` 时，
+   不能按明确拒单处理；按原命令和订单 ID 查询，等待私有流及 REST 对账，不换 ID 重投。
+   已取得租约且启用周期对账时，首次私有流订阅断线或超时、恢复快照遇到适配器网络错误，
+   应观察到 `PRIVATE_STREAM_START_FAILED` 或 `PRIVATE_RECOVERY_FAILED`。此时执行器仍可存活，
+   但不得接收新增风险。下一次周期对账必须重新验证租约、建立私有流并取得完整覆盖；
+   只恢复了公共行情、REST 登录或 WebSocket 连接均不算交易就绪。若进程在取得租约前
+   退出，先核实网络、身份与旧租约，按无策略方式恢复对账，不自动重启交易策略。
+   结束时停止本轮策略，复查交易所挂单、账本、未入账成交和对账差异，并记录剩余模拟持仓。
+   参见 [Binance Spot REST 返回码](https://developers.binance.com/en/docs/products/spot/rest-api)
+   和 [Spot 错误码](https://github.com/binance/binance-spot-api-docs/blob/master/errors.md)。
 
 ## 3. 健康与登录
 

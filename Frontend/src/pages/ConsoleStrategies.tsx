@@ -1,5 +1,7 @@
+import { Link } from 'react-router-dom'
 import { useStrategyRegistry, useLoadedStrategies } from '@/hooks'
 import { RuntimeFactsPanel, HealthReasonsPanel } from '@/components/console'
+import { StrategyObservationPanel } from '@/components/console/StrategyObservationPanel'
 import { useConsoleFoundation } from '@/hooks/useConsoleFoundation'
 import { PageHeader } from '@/components/layout'
 import { EmptyState, ErrorState, LoadingState } from '@/components/ui'
@@ -21,6 +23,26 @@ export function ConsoleStrategies() {
         </button>
       </PageHeader>
       <div className="space-y-6 p-6">
+        <nav aria-label="Demo 交易旅程" className="flex flex-wrap gap-2 text-sm">
+          <Link
+            to="/research"
+            className="rounded border border-gray-700 bg-gray-800/40 px-3 py-2 text-gray-200 hover:bg-gray-700/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+          >
+            用已安装策略进行研究回测
+          </Link>
+          <Link
+            to="/trading"
+            className="rounded border border-gray-700 bg-gray-800/40 px-3 py-2 text-gray-200 hover:bg-gray-700/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+          >
+            查看交易与资产事实
+          </Link>
+          <Link
+            to="/risk"
+            className="rounded border border-gray-700 bg-gray-800/40 px-3 py-2 text-gray-200 hover:bg-gray-700/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+          >
+            查看风险控制事实
+          </Link>
+        </nav>
         {registry.isLoading || loaded.isLoading ? <LoadingState message="正在读取策略目录与运行观察…" /> : null}
         {registry.isError || loaded.isError ? (
           <ErrorState
@@ -84,6 +106,11 @@ export function ConsoleStrategies() {
           )}
         </section>
 
+        <StrategyObservationPanel
+          facts={facts}
+          requestActive={isRefreshing}
+          refreshFailed={Boolean(factsError)}
+        />
         <HealthReasonsPanel health={health} error={healthError} />
         <RuntimeFactsPanel facts={facts} requestActive={isRefreshing} refreshFailed={Boolean(factsError)} />
         {factsError && <div role="alert" className="text-sm text-red-300">{factsError}</div>}

@@ -9,6 +9,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from functools import partial
 
 import uvicorn
 
@@ -39,6 +40,15 @@ class NoExchangeIO:
 
     cancel_order = place_order
     query_order = place_order
+
+
+async def read_execution_lease(pool, scope: str) -> dict | None:
+    row = await pool.fetchrow(
+        "SELECT owner,fencing_token AS token,expires_at>clock_timestamp() AS valid "
+        "FROM trading_runtime_leases WHERE scope=$1",
+        scope,
+    )
+    return dict(row) if row is not None else None
 
 
 class RemoteTradingReadiness:
@@ -188,13 +198,7 @@ async def lifespan(app):
             defer_send=True,
         )
 
-        async def lease_reader(scope):
-            return await pool.fetchrow(
-                "SELECT owner,fencing_token AS token,expires_at>clock_timestamp() AS valid "
-                "FROM trading_runtime_leases WHERE scope=$1",
-                scope,
-            )
-
+        lease_reader = partial(read_execution_lease, pool)
         readiness = RemoteTradingReadiness(
             service, account_id, lease_reader, dr_gate=dr_gate_from_env()
         )

@@ -740,6 +740,26 @@ interface GetLatestSnapshotParams {
 - 所有响应经 Zod 运行时校验（`src/contracts/research.ts`）；字段漂移会以错误态呈现，
   不静默渲染。
 
+### 7.10 策略运行与评价只读观察（Demo）
+
+`/strategies` 页在运行时事实可信时展示执行端发布的只读观察；与交易就绪严格区分。
+
+| 方法 | 路径 | 描述 |
+|------|------|------|
+| GET | `/v1/trading/books?account_id=` | 各资金簿余额、持仓、可用 / 冻结、权益与估值完整性 |
+| GET | `/v1/executions?account_id=&deployment_id=` | 本部署成交明细与原币种费用 |
+
+前端行为约定：
+
+- 仅当 `status === "current"`、执行观察未过期（`isExecutionObservationCurrent`）、无读取失败 /
+  刷新中，且 `account_id` / `strategy_id` / `deployment_id` / `book_id` 均明确时发起只读查询；
+  否则降级且**不发起任何请求**。
+- books 按事实 `book_id` 精确匹配；只展示后端给出的 `valuation_complete` / `equity` /
+  `positions` / `available` / `held`。估值不完整时权益显示「权益不可用」，不硬编码 0。
+- 资金簿可能包含人工准备交易，不能等同策略收益；前端不推导盈亏、不伪造绩效数字。
+- 展示真实 `warmup_state` / `strategy_ready`（空值显示「未知」）；明确标注「仅观察，不代表交易就绪」。
+- 空、请求错误、身份不匹配分别展示空态 / 错误态 / 身份不匹配，不伪造成交；全程不发起写请求。
+
 ---
 
 ## 8. WebSocket 接口
