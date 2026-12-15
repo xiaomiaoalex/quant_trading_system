@@ -1204,6 +1204,9 @@ def test_merged_demo_compose_routes_alerting_to_external_endpoints(tmp_path):
         "\n".join(
             [
                 "QTS_COMPOSE_PROJECT=qts_parentfix_render",
+                "QTS_ORIGIN=http://127.0.0.1:18091",
+                f"QTS_RUNTIME_DIGEST={DIGEST}",
+                f"QTS_DEMO_UI_IMAGE=ghcr.io/example/qts-ui@sha256:{'e' * 64}",
                 f"QTS_RELEASE_IMAGE={IMAGE}",
                 f"QTS_RELEASE_ID={RELEASE_ID}",
                 f"QTS_RELEASE_COMMIT={COMMIT}",

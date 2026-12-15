@@ -28,14 +28,18 @@ if str(ROOT) not in sys.path:
 
 from scripts.collect_runtime_release_binding import (
     APP_SERVICES,
+    DEFAULT_WEB_URL,
     EXPECTED_SERVICES,
-    LABEL_ENVIRONMENT,
     LABEL_RELEASE_COMMIT,
     LABEL_RELEASE_ID,
-    _digest_of,
     _http,
     collect_containers,
+    collect_web_health,
+    validate_release_args,
+    validate_release_images,
+    validate_web_health,
 )
+from scripts.release_binding import pinned_digest, valid_ui_digest
 
 ACCOUNT_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 
@@ -182,11 +186,15 @@ def evaluate(
     expected_release_id: str,
     expected_commit: str,
     expected_digest: str,
+    expected_ui_digest: str | None = None,
+    web: dict[str, Any] | None = None,
 ) -> list[str]:
     errors: list[str] = []
     if mode not in {"pre", "post"}:
         return ["MODE_INVALID"]
-    for service in EXPECTED_SERVICES:
+    with_web = expected_ui_digest is not None or web is not None
+    services = (*EXPECTED_SERVICES, "web") if with_web else EXPECTED_SERVICES
+    for service in services:
         item = containers.get(service)
         if item is None or not item.get("present"):
             errors.append(f"CONTAINER_MISSING:{service}")
@@ -196,17 +204,36 @@ def evaluate(
         if item.get("health") != "healthy":
             errors.append(f"CONTAINER_NOT_HEALTHY:{service}:{item.get('health')}")
     if mode == "post":
-        for service in APP_SERVICES:
-            item = containers.get(service) or {}
-            labels = item.get("labels") or {}
-            if labels.get(LABEL_RELEASE_ID) != expected_release_id:
-                errors.append(f"LABEL_RELEASE_ID_MISMATCH:{service}")
-            if str(labels.get(LABEL_RELEASE_COMMIT) or "").lower() != expected_commit.lower():
-                errors.append(f"LABEL_RELEASE_COMMIT_MISMATCH:{service}")
-            if labels.get(LABEL_ENVIRONMENT) != "demo":
-                errors.append(f"LABEL_ENVIRONMENT_MISMATCH:{service}")
-            if _digest_of(str(item.get("image") or "")) != expected_digest:
-                errors.append(f"IMAGE_DIGEST_MISMATCH:{service}")
+        errors.extend(
+            validate_release_images(
+                containers,
+                expected_release_id=expected_release_id,
+                expected_commit=expected_commit,
+                expected_digest=expected_digest,
+                expected_ui_digest=expected_ui_digest,
+            )
+        )
+    if with_web:
+        if expected_ui_digest is None or (
+            mode == "pre" and not valid_ui_digest(expected_ui_digest, expected_digest)
+        ):
+            errors.append("IMAGE_DIGEST_INVALID:web")
+        if mode == "pre":
+            control = containers.get("control") or {}
+            labels = control.get("labels") or {}
+            expected_release_id = str(labels.get(LABEL_RELEASE_ID) or "")
+            expected_commit = str(labels.get(LABEL_RELEASE_COMMIT) or "")
+            expected_digest = pinned_digest(str(control.get("image") or ""))
+        errors.extend(
+            validate_web_health(
+                web,
+                expected_release_id=expected_release_id,
+                expected_commit=expected_commit,
+                expected_digest=expected_digest,
+                allow_blocked=True,
+                control_health=health,
+            )
+        )
     live = (health.get("live") or {}).get("status")
     ready = (health.get("ready") or {}).get("status")
     trading = health.get("trading") or {}
@@ -264,7 +291,7 @@ def evaluate(
         errors.append("EXECUTION_OWNER_NOT_ALIGNED")
     if str(lease.get("fencing_token") or "") != str(runtime.get("token") or ""):
         errors.append("EXECUTION_FENCING_NOT_ALIGNED")
-    if mode == "pre":
+    if mode == "pre" or with_web:
         blocked = facts.get("new_risk_blocked")
         if blocked is None:
             errors.append("NEW_RISK_STATE_UNKNOWN")
@@ -282,6 +309,8 @@ def collect(
     expected_release_id: str,
     expected_commit: str,
     expected_digest: str,
+    expected_ui_digest: str | None = None,
+    web_url: str | None = None,
 ) -> dict[str, Any]:
     containers = collect_containers(project)
     health = {
@@ -289,9 +318,15 @@ def collect(
         "ready": _http(control_url.rstrip("/") + "/health/ready"),
         "trading": _http(control_url.rstrip("/") + "/health/trading"),
     }
+    with_web = expected_ui_digest is not None or web_url is not None
+    web = (
+        collect_web_health(web_url if web_url is not None else DEFAULT_WEB_URL)
+        if with_web
+        else None
+    )
     facts = collect_db_facts(compose_files, project, account_id)
     return {
-        "schema_version": 1,
+        "schema_version": 2 if with_web else 1,
         "runtime_inspected": True,
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "compose_project": project,
@@ -299,6 +334,7 @@ def collect(
         "release_id": expected_release_id,
         "commit": expected_commit.lower(),
         "image_digest": expected_digest,
+        **({"ui_image_digest": expected_ui_digest, "web": web} if with_web else {}),
         "containers": containers,
         "health": health,
         "facts": facts,
@@ -341,10 +377,12 @@ def main() -> int:
     parser.add_argument("--project", required=True)
     parser.add_argument("--compose-file", action="append", default=None)
     parser.add_argument("--control-url", default="http://127.0.0.1:18090")
+    parser.add_argument("--web-url", default=DEFAULT_WEB_URL)
     parser.add_argument("--account-id", required=True)
     parser.add_argument("--expected-release-id", required=True)
     parser.add_argument("--expected-commit", required=True)
     parser.add_argument("--expected-digest", required=True)
+    parser.add_argument("--expected-ui-digest", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
         "--wait-timeout",
@@ -359,6 +397,7 @@ def main() -> int:
         help="Seconds between post gate attempts (default: 15)",
     )
     args = parser.parse_args()
+    validate_release_args(parser, args)
     compose_files = args.compose_file or ["compose.yml", "deploy/compose.demo.yml"]
 
     def collect_snapshot() -> dict[str, Any]:
@@ -367,6 +406,8 @@ def main() -> int:
             compose_files=compose_files,
             control_url=args.control_url,
             account_id=args.account_id,
+            web_url=args.web_url,
+            expected_ui_digest=args.expected_ui_digest,
             expected_release_id=args.expected_release_id,
             expected_commit=args.expected_commit,
             expected_digest=args.expected_digest,
@@ -378,6 +419,8 @@ def main() -> int:
             containers=snapshot["containers"],
             health=snapshot["health"],
             facts=snapshot["facts"],
+            web=snapshot.get("web"),
+            expected_ui_digest=args.expected_ui_digest,
             expected_release_id=args.expected_release_id,
             expected_commit=args.expected_commit,
             expected_digest=args.expected_digest,

@@ -1,0 +1,24 @@
+services:
+  control:
+    environment:
+      QTS_RELEASE_ID: ${QTS_PREVIEW_ID:?QTS_PREVIEW_ID is required}
+      QTS_RELEASE_COMMIT: ${QTS_PREVIEW_COMMIT:?QTS_PREVIEW_COMMIT is required}
+      QTS_RELEASE_IMAGE: ${QTS_PREVIEW_RUNTIME_IMAGE_ID:?QTS_PREVIEW_RUNTIME_IMAGE_ID is required}
+
+  web:
+    image: ${QTS_PREVIEW_UI_IMAGE:?QTS_PREVIEW_UI_IMAGE is required}
+    user: "101:101"
+    environment:
+      QTS_PREVIEW_ID: ${QTS_PREVIEW_ID:?QTS_PREVIEW_ID is required}
+      QTS_PREVIEW_COMMIT: ${QTS_PREVIEW_COMMIT:?QTS_PREVIEW_COMMIT is required}
+      QTS_PREVIEW_RUNTIME_IMAGE_ID: ${QTS_PREVIEW_RUNTIME_IMAGE_ID:?QTS_PREVIEW_RUNTIME_IMAGE_ID is required}
+    ports:
+      - "127.0.0.1:${QTS_PREVIEW_HTTP_PORT:?QTS_PREVIEW_HTTP_PORT is required}:8080"
+    depends_on:
+      control:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 5s
+      timeout: 3s
+      retries: 12

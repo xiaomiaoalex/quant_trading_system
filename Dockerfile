@@ -74,7 +74,7 @@ RUN pip install --no-cache-dir --upgrade "pip==26.3" \
 
 COPY . .
 RUN useradd --create-home --uid 10001 qts \
-    && mkdir -p /var/lib/qts \
+    && mkdir -p /var/lib/qts/backup /var/lib/qts/alerts \
     && chown -R qts:qts /app /var/lib/qts
 
 USER qts

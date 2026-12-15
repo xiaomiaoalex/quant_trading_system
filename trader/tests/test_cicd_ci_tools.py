@@ -174,6 +174,45 @@ def test_release_manifest_records_real_hashes(tmp_path):
     assert manifest["evidence"]["junit"][0]["present"] is True
 
 
+def test_release_manifest_binds_the_second_image_to_its_scan_and_gateway(tmp_path):
+    args = _release_args(tmp_path)
+    args.allow_missing_evidence = False
+    args.ui_image = "ghcr.io/example/qts-ui@sha256:" + "b" * 64
+    for name in ("coverage", "frontend", "sbom", "scan", "ui_sbom", "ui_scan"):
+        path = tmp_path / name
+        path.write_text("{}", encoding="utf-8")
+        setattr(args, name, str(path))
+    smoke = tmp_path / "startup.json"
+    args.startup_smoke = str(smoke)
+    result = {
+        "image": args.image_digest,
+        "passed": True,
+        "image_digest_ok": True,
+        "ui_image": args.ui_image,
+        "ui_image_digest_ok": True,
+        "web_ok": True,
+    }
+    smoke.write_text(json.dumps(result), encoding="utf-8")
+    manifest = release_manifest.build_manifest(args)
+    assert manifest["schema_version"] == 2
+    assert manifest["ui_image"] == args.ui_image
+    assert manifest["ui_image_digest"] == "sha256:" + "b" * 64
+    for key in ("ui_sbom", "ui_scan"):
+        assert manifest["evidence"][key]["sha256"] == release_manifest.sha256_file(tmp_path / key)
+    assert manifest["startup_smoke_summary"]["web_ok"] is True
+    for bad in ({"ui_image": args.image_digest}, {"web_ok": False}, {"ui_image_digest_ok": False}):
+        smoke.write_text(json.dumps(result | bad), encoding="utf-8")
+        with pytest.raises(SystemExit, match="RELEASE_UI_SMOKE"):
+            release_manifest.build_manifest(args)
+    smoke.write_text(json.dumps(result), encoding="utf-8")
+    args.ui_scan = str(tmp_path / "missing")
+    with pytest.raises(SystemExit, match="RELEASE_EVIDENCE_MISSING: ui_scan"):
+        release_manifest.build_manifest(args)
+    args.ui_image = "ghcr.io/example/qts-ui:latest"
+    with pytest.raises(SystemExit, match="RELEASE_UI_IMAGE_INVALID"):
+        release_manifest.build_manifest(args)
+
+
 def test_release_manifest_rejects_mutable_or_wrong_references(tmp_path):
     args = _release_args(tmp_path)
     args.image_digest = "ghcr.io/example/qts:latest"

@@ -30,20 +30,55 @@ digest 重启。历史 Demo/Demo 观察证据绑定当时的 commit + digest，�
 | --- | --- | --- |
 | PR 的 `CI Required` 成功 | 该 commit 通过声明的本地/托管检查 | 该 commit 的镜像已发布或 Demo 已验收 |
 | `Release Build` 推送 digest | 同一 commit 构建出唯一应用镜像 | 该 digest 已部署或运行健康 |
-| `Deploy Demo` dry-run 通过 | 配置、manifest 和预检结构正确 | 已连接 Demo 主机或启动容器 |
-| `Deploy Demo` 受保护部署完成 | 固定 digest 已启动 | 24h 观察/对账/恢复已通过 |
+| `Deploy Demo` dry-run 通过 | 公开项目仅核对发布；私有项目额外验证配置 | 已连接主机或启动容器 |
+| 公开项目受保护审批完成 | 允许指定 manifest 和操作在限时内拉取一次 | 主机已安装、风险已恢复或交易已就绪 |
+| 主机首装成功 | 四服务启动且新增风险持久阻断 | Execution、真实登录、交易或 24h 验收通过 |
 | `summarize_observation.py --strict-release` 通过 | 指定窗口满足观察门禁 | 历史窗口自动适用于新 digest |
 
 ## 2. 发布前输入
 
 1. `workflow_run` 触发的 `Release Build` 产物 `release-evidence`：
-   `release-manifest.json`、`sbom.cdx.json`、`trivy.sarif`。
-2. manifest 中的 `commit`、`image_digest`（`repo@sha256:<64 hex>`）、
+   `release-manifest.json`、`sbom.cdx.json`、`trivy.sarif`、`ui-sbom.cdx.json`、`ui-trivy.sarif`。
+   两个 SARIF 门禁都可能因任何可修复项而失败，不得仅凭 HIGH/CRITICAL 为零放行。
+2. v2 manifest 中的 `commit`、`image` 与 `ui_image`（`repo@sha256:<64 hex>`）、两份 digest、
    `workflow_run`、依赖约束文件 SHA-256、测试/前端 artifact 摘要。
 3. 运维填写并审批的变更单：变更内容、风险、schema 兼容结论、回滚目标 digest、
    批准人、观察窗口。不得在 workflow 中自动生成批准。
-4. 受保护 GitHub Environment `demo` 的 secrets/vars（见 `deploy/demo.env.example`
-   的键名）。本仓库不保存实际值。
+4. 私有项目使用受保护 `demo` 的 secrets/vars；个人公开项目使用主机私有配置。仓库不保存实际值。
+
+### 2.1 个人项目：审批与主机拉取
+
+1. GitHub `demo` 自定义部署分支只允许 branch `main`，唯一 required reviewer 为仓库所有者。
+   个人项目允许本人审批自己的 dispatch；这是两次人工操作，不是独立人员复核。不得自动批准、
+   管理员跳过、用标签规则代替分支限制，或给公开仓库注册连到 Demo 主机的 Runner。
+   在管理工作站用 `python scripts/check_demo_infrastructure.py --repository OWNER/REPO --personal-pull --json-out artifacts/demo/infra.json`
+   审计。该报告不证明主机准备好。私有仓库不传 `--personal-pull`，仍需禁止自审、独立审核、专用 Linux x64 runner 与完整环境配置。
+2. 用受信工作站下载成功的 main Release Build 的 `release-evidence`。不改写、不重新序列化
+   `release-manifest.json`，按字节传给主机。主机使用干净的同一 main checkout，工作目录外
+   的 `/srv/qts-demo/` 归专用部署用户，权限 700；预建 `dr-evidence/`（运行用户可读），
+   及对应的 `bootstrap.env` / `activate.env` / `upgrade.env`（属主为部署用户，600，不是符号链接）。
+   参照 `deploy/demo.env.example`，逐行纯文本 `KEY=value`，不要加引号或通过 Shell source。
+   设 `QTS_DEMO_REPOSITORY=OWNER/REPO`、`QTS_COMPOSE_PROJECT=qts_demo`、`QTS_ACCOUNT_ID=binance_spot_demo`。
+   release 身份、镜像、模式由已核验的 manifest 和批准记录注入；无需在主机放 GitHub API 令牌。
+   私有 GHCR 包仍需由操作员给 Docker 配置只读拉取权限。不得把凭据写入参数、聊天或日志。
+3. 在 `main` 上手动运行 Deploy Demo，传 build run ID、完整 `image`、commit、release ID、模式。
+   先 dry-run。实际请求另设 `dry_run=false` 和 `confirm_deploy=true`，本人在 GitHub
+   Review deployments 核对模式与 manifest SHA 后批准。托管作业不接触主机或交易凭据。
+4. 主机执行 `python3 -m scripts.apply_demo_pull --approval-run <Deploy运行ID> --mode bootstrap --manifest <原始清单路径>`。
+   先不加 `--apply` 检查；确认后同命令追加 `--apply`。主机匿名读取 GitHub API，检查实际
+   approvals、作业名、原始 manifest SHA、main、发布来源和完成时间；网络错误、一小时过期、
+   重跑、已消费、审批不匹配均拒绝。主机使用互斥锁，每次申请只允许一次实际尝试；
+   失败保留 `approval-<ID>/` 和现场，禁止清卷、删除消费记录、将部分安装误作新装。
+
+| 模式 | 先决条件与结果 |
+|---|---|
+| `bootstrap` | 只接受没有已停容器、卷、网络或旧 DR 文件的专用项目。保留认证、外部告警、DR required 和 RPO 配置；不填旧 digest、策略/预热、部署 ID、交易密钥文件路径、S3 密钥。PG 先启动，Control 一次性进程持久化人工阻断，再启动告警、Control 和 Web。经 18091 检查同源空登录 422、错误 Origin 403；不创建会话。 |
+| `activate` | 同一发布另行审批。真实异机备份/独立恢复证据、schema 兼容证据、获批策略/预热和部署 ID、专属 S3 凭据与 `quant-trading/` 前缀、两个不同的 Demo 文件（`/srv/qts-demo/secrets/` 下，UID 10001、0400/0600）全部满足，旧 digest 留空。冻结写入口、重验唯一阻断和无租约，再启四个剩余服务，运行正式 post。若中断，保留阻断并人工调查，不自动解封。 |
+| `upgrade` | 仅完整在线栈，额外要求真实上版 digest 和回滚兼容证据，原 pre/post、账务与租约检查不变。 |
+
+首装至激活完成前冻结 main；若 main 前移，停止操作并专项核对版本与恢复方案，不替换首装标记。
+首装与激活之间须经受控备份/恢复演练产生真实证据；不能复用其他数据库或历史项目的文件。
+公开仓库的 `demo-evidence.yml` 不使用自托管 runner；按 $7 在主机受控执行，受限交易仍需另行确认。
 
 ## 3. 发布预检（fail-closed）
 
@@ -114,7 +149,7 @@ python scripts/deploy_preflight.py \
 2. 等待 `QUEUED`/`SENDING`/`UNKNOWN` 命令收敛；未知结果不得假定安全，不得自动重发。
 3. 确认目标 Compose project、端口、卷与现有 `qts-postgres`/`qts_pgdata` 不同：
    `deploy/compose.demo.yml` 强制 `QTS_COMPOSE_PROJECT`，端口默认
-   65432/18090/18085，卷名带 project 前缀。
+   65432/18090/18091/18095，卷名带 project 前缀。浏览器只访问 `http://127.0.0.1:18091`。
 4. 确认当前执行 owner/fencing token 唯一；旧 owner 不得继续写入。
 
 ## 5. 数据副本上的迁移与兼容验证
@@ -138,12 +173,8 @@ python scripts/deploy_preflight.py \
 
 ## 6. 固定 digest 启动与对账
 
-```bash
-docker compose -f compose.yml -f deploy/compose.demo.yml \
-  --env-file <受控 env> pull postgres control execution research history backup alert-sink
-docker compose -f compose.yml -f deploy/compose.demo.yml \
-  --env-file <受控 env> up -d --no-build
-```
+通过 $2.1 或私有项目受保护 job 编排，不直接全栈 `up`。Web 使用独立 digest，
+alert-sink 从同版 runtime 读取内置脚本，禁止挂载临时 runner 源码。下列要求适用激活和升级。
 
 启动后必须同时满足：
 
@@ -156,11 +187,11 @@ docker compose -f compose.yml -f deploy/compose.demo.yml \
 - 告警心跳/ack、外部告警路径、备份与异机证明正常；
 - Control 无交易凭据，Execution 只引用挂载的 secret 文件，非 Demo 环境拒绝启动。
 
-`scripts/compose_smoke.py --image <repo@sha256:...> --require-digest` 是隔离启动的最低
+`scripts/compose_smoke.py --image <repo@sha256:...> --ui-image <repo-ui@sha256:...> --commit <SHA> --require-digest` 是隔离启动的最低
 证据；它使用任务自有 project，验证前后既有资源身份完全一致（包括原本不存在），并
 确认清理后无残留容器/卷。
 
-正式 Demo 部署由 `deploy-demo.yml` 执行，并在容器启动前后各跑一次可执行门禁：
+正式在线升级在容器切换前后各跑一次可执行门禁：
 
 ```bash
 # 启动前：新增风险已关闭、命令收敛、单一 owner/有效 fencing
@@ -172,6 +203,7 @@ python scripts/deploy_gate.py --mode pre \
   --expected-release-id "$QTS_RELEASE_ID" \
   --expected-commit "$QTS_RELEASE_COMMIT" \
   --expected-digest "${QTS_RELEASE_IMAGE#*@}" \
+  --expected-ui-digest "$QTS_UI_DIGEST" --web-url "$QTS_ORIGIN" \
   --output artifacts/deploy/pre-gate.json
 
 # 启动后：全部容器 healthy、固定 digest/label、/health/trading ready、无未入账成交
@@ -217,6 +249,7 @@ python scripts/summarize_observation.py \
   --release-evidence artifacts/demo/release-binding.json \
   --expected-release-id <release-id> \
   --expected-commit <40hex> --expected-digest sha256:<64hex> \
+  --expected-ui-digest sha256:<UI-64hex> \
   --json-out artifacts/demo/observation-summary.json
 ```
 
@@ -311,7 +344,7 @@ python scripts/collect_runtime_release_binding.py \
 | 真实采集验证 | `scripts/verify_deploy_gate_live.py` 的 JSON 输出（真实 `docker compose exec` + `psql`） |
 | 迁移/守恒 | `test_cicd_migration_safety.py`、`test_cicd_migration_compat.py` 的 JUnit |
 | Demo E2E/观察 | `e2e.json`、`observation.jsonl`、`observation-summary.json`、release binding |
-| 回滚目标 | manifest 中的 previous digest、rollback compat evidence |
+| 回滚目标 | 运维输入 `QTS_PREVIOUS_IMAGE_DIGEST`、rollback compat evidence；非 release manifest 字段 |
 
 所有证据必须绑定 commit + digest + 环境；任何未执行项在交付报告中明确列出，不得以
 历史 artifacts 或旧 digest 结果替代。

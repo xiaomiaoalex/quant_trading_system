@@ -59,6 +59,7 @@ def evaluate(
     commit: str,
     digest: str,
     release_id: str,
+    require_ui: bool = False,
     expected_branch: str = "main",
     expected_workflow_path: str = ".github/workflows/release-build.yml",
 ) -> list[str]:
@@ -96,6 +97,23 @@ def evaluate(
         errors.append("MANIFEST_RELEASE_ID_MISMATCH")
     if str(manifest.get("environment") or "") != "demo":
         errors.append("MANIFEST_ENVIRONMENT_NOT_DEMO")
+    if require_ui or manifest.get("schema_version") == 2:
+        registry = f"ghcr.io/{repository.lower()}"
+        if (
+            manifest.get("schema_version") != 2
+            or str(manifest.get("workflow_run")) != run_id
+            or manifest.get("tree_clean") is not True
+        ):
+            errors.append("MANIFEST_RELEASE_BINDING_INVALID")
+        if digest != f"{registry}@{expected_digest}" or manifest.get("image") != digest:
+            errors.append("MANIFEST_IMAGE_REFERENCE_MISMATCH")
+        ui_digest = str(manifest.get("ui_image_digest") or "")
+        if (
+            not DIGEST_RE.fullmatch(ui_digest)
+            or ui_digest == expected_digest
+            or manifest.get("ui_image") != f"{registry}-ui@{ui_digest}"
+        ):
+            errors.append("MANIFEST_UI_REFERENCE_MISMATCH")
     return errors
 
 
@@ -113,6 +131,7 @@ def main() -> int:
     parser.add_argument("--token-env", default="GITHUB_TOKEN")
     parser.add_argument("--run-json-out", type=Path, default=None)
     parser.add_argument("--json-out", type=Path, default=None)
+    parser.add_argument("--github-env", type=Path)
     args = parser.parse_args()
 
     if args.run_json is not None:
@@ -139,7 +158,13 @@ def main() -> int:
         release_id=args.release_id,
         expected_branch=args.expected_branch,
         expected_workflow_path=args.expected_workflow_path,
+        require_ui=True,
     )
+    if not errors and args.github_env:
+        with args.github_env.open("a", encoding="utf-8") as output:
+            output.write(f"QTS_DEMO_UI_IMAGE={manifest['ui_image']}\n")
+            output.write(f"QTS_UI_DIGEST={manifest['ui_image_digest']}\n")
+            output.write(f"QTS_RUNTIME_DIGEST={_normalise_digest(args.digest)}\n")
     result = {"ok": not errors, "errors": errors, "run_id": args.run_id}
     text = json.dumps(result, indent=2, sort_keys=True)
     print(text)

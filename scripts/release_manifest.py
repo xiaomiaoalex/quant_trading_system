@@ -85,9 +85,16 @@ def build_manifest(args: argparse.Namespace) -> dict[str, Any]:
     image_ref = args.image_digest.strip()
     if not REF_RE.fullmatch(image_ref):
         raise SystemExit(f"invalid --image-digest reference: {args.image_digest!r}")
+    ui_image = getattr(args, "ui_image", "")
+    if ui_image and (
+        not REF_RE.fullmatch(ui_image)
+        or ui_image.split("@")[0] != image_ref.split("@")[0] + "-ui"
+        or _normalise_digest(ui_image) == image_digest
+    ):
+        raise SystemExit("RELEASE_UI_IMAGE_INVALID")
 
     manifest: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2 if ui_image else 1,
         "release_id": args.release_id,
         "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "commit": commit,
@@ -116,6 +123,12 @@ def build_manifest(args: argparse.Namespace) -> dict[str, Any]:
             "This manifest does not claim the current digest passed the Demo 24h window.",
         ],
     }
+    if ui_image:
+        manifest["ui_image"] = ui_image
+        manifest["ui_image_digest"] = _normalise_digest(ui_image)
+        for key in ("ui_sbom", "ui_scan"):
+            path = getattr(args, key, "")
+            manifest["evidence"][key] = _artifact(Path(path)) if path else None
     if not args.allow_missing_evidence:
         required = {
             "ci_constraints": manifest["dependencies"]["ci_constraints"]["present"],
@@ -135,6 +148,12 @@ def build_manifest(args: argparse.Namespace) -> dict[str, Any]:
                 and manifest["evidence"]["startup_smoke"]["present"]
             ),
         }
+        if ui_image:
+            for key in ("ui_sbom", "ui_scan"):
+                artifact = manifest["evidence"][key]
+                required[key] = bool(
+                    artifact and artifact["present"] and artifact["kind"] == "file"
+                )
         missing = sorted(key for key, present in required.items() if not present)
         if missing:
             raise SystemExit("RELEASE_EVIDENCE_MISSING: " + ",".join(missing))
@@ -151,6 +170,16 @@ def build_manifest(args: argparse.Namespace) -> dict[str, Any]:
             "image_digest_ok": smoke.get("image_digest_ok"),
             "all_health": smoke.get("health"),
         }
+        if ui_image:
+            if (
+                smoke.get("ui_image") != ui_image
+                or smoke.get("ui_image_digest_ok") is not True
+                or smoke.get("web_ok") is not True
+            ):
+                raise SystemExit("RELEASE_UI_SMOKE_NOT_VERIFIED")
+            manifest["startup_smoke_summary"].update(
+                ui_image=ui_image, ui_image_digest_ok=True, web_ok=True
+            )
     return manifest
 
 
@@ -162,6 +191,9 @@ def main() -> int:
     parser.add_argument("--workflow", default="release-build")
     parser.add_argument("--workflow-run", default="")
     parser.add_argument("--image-digest", required=True, help="repo@sha256:<64 hex>")
+    parser.add_argument("--ui-image", required=True)
+    parser.add_argument("--ui-sbom", required=True)
+    parser.add_argument("--ui-scan", required=True)
     parser.add_argument("--tree-clean", action="store_true")
     parser.add_argument("--schema-version", type=int, default=3)
     parser.add_argument("--environment", default="demo")
@@ -186,6 +218,8 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
+    if not args.ui_image:
+        raise SystemExit("RELEASE_UI_IMAGE_INVALID")
     manifest = build_manifest(args)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")

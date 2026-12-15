@@ -126,6 +126,7 @@ def _load_release_evidence(
     expected_digest: str,
     expected_environment: str,
     expected_release_id: str = "",
+    expected_ui_digest: str | None = None,
     strict: bool,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     blockers: list[str] = []
@@ -171,6 +172,7 @@ def _load_release_evidence(
                 expected_release_id=expected_release_id or release_id,
                 expected_commit=expected_commit,
                 expected_digest=expected_digest,
+                expected_ui_digest=expected_ui_digest,
                 expected_environment=expected_environment,
             )
         )
@@ -237,6 +239,7 @@ def main() -> int:
     )
     parser.add_argument("--expected-commit", default="")
     parser.add_argument("--expected-digest", default="")
+    parser.add_argument("--expected-ui-digest")
     parser.add_argument("--expected-environment", default="demo")
     parser.add_argument(
         "--expected-release-id",
@@ -383,6 +386,7 @@ def main() -> int:
         expected_digest=args.expected_digest,
         expected_environment=args.expected_environment,
         expected_release_id=args.expected_release_id,
+        expected_ui_digest=args.expected_ui_digest,
         strict=args.strict_release,
     )
     # Every sample must have been served by the bound runtime; the identity is

@@ -62,6 +62,46 @@ def test_matching_trusted_main_release_is_accepted():
     assert _errors() == []
 
 
+def test_protected_deploy_rejects_legacy_swapped_or_foreign_images():
+    runtime = f"ghcr.io/{REPOSITORY}@{DIGEST}"
+    ui_digest = "sha256:" + "b" * 64
+    ui = f"ghcr.io/{REPOSITORY}-ui@{ui_digest}"
+    valid = _manifest(
+        schema_version=2,
+        workflow_run="12345",
+        tree_clean=True,
+        image=runtime,
+        ui_image=ui,
+        ui_image_digest=ui_digest,
+    )
+
+    def check(manifest, image=runtime):
+        return evaluate(
+            run=_run(),
+            manifest=manifest,
+            repository=REPOSITORY,
+            run_id="12345",
+            commit=COMMIT,
+            digest=image,
+            release_id=RELEASE_ID,
+            require_ui=True,
+        )
+
+    assert check(valid) == []
+    assert check(_manifest())
+    assert check(valid, "ghcr.io/other/repo@" + DIGEST)
+    for override in (
+        {"workflow_run": "12346"},
+        {"tree_clean": False},
+        {"image": ui},
+        {"ui_image": runtime},
+        {"ui_image_digest": DIGEST},
+        {"ui_image": f"ghcr.io/other/repo-ui@{ui_digest}"},
+        {"ui_image": f"ghcr.io/{REPOSITORY}-ui@{DIGEST}", "ui_image_digest": DIGEST},
+    ):
+        assert check(valid | override), override
+
+
 def test_non_main_or_unsuccessful_run_is_rejected():
     errors = _errors(run=_run(head_branch="feature/x", conclusion="failure", status="in_progress"))
     assert "PROVENANCE_BRANCH_MISMATCH" in errors
@@ -126,7 +166,7 @@ def _step(text: str, name: str) -> str:
 
 def test_trivy_action_is_pinned_to_a_full_commit_never_a_movable_ref():
     refs = re.findall(r"aquasecurity/trivy-action@([^\s#]+)", _release_workflow())
-    assert len(refs) == 2, f"expected both Trivy steps to use the action, got {len(refs)}"
+    assert len(refs) == 4, f"expected both scans for each image, got {len(refs)}"
     for ref in refs:
         assert re.fullmatch(r"[0-9a-f]{40}", ref), (
             "trivy-action must be pinned to a full 40-hex commit SHA; a tag can reference a "
@@ -143,6 +183,32 @@ def test_the_sbom_gate_still_binds_the_built_digest_and_emits_cyclonedx():
     assert "steps.build.outputs.digest" in sbom, "SBOM must scan the fixed build digest on publish"
     assert "format: cyclonedx" in sbom
     assert "output: reports/sbom.cdx.json" in sbom
+
+
+def test_release_console_uses_an_independent_scanned_digest():
+    import yaml
+
+    steps = yaml.safe_load(_release_workflow())["jobs"]["build-image"]["steps"]
+    ui = next(step for step in steps if step.get("id") == "release-ui")
+    assert ui["with"]["file"] == "Frontend/Dockerfile.preview"
+    assert ui["with"]["push"] == "${{ env.PUBLISH == 'true' }}"
+    assert ui["with"]["load"] == "${{ env.PUBLISH != 'true' }}"
+    assert ui["with"]["sbom"] == "${{ env.PUBLISH == 'true' }}"
+    assert "mode=max" in ui["with"]["provenance"]
+    for output in ("ui-trivy.sarif", "ui-sbom.cdx.json"):
+        scan = next(
+            step for step in steps if step.get("with", {}).get("output") == "reports/" + output
+        )
+        assert "steps.release-ui.outputs.digest" in scan["with"]["image-ref"]
+        assert "if" not in scan and "continue-on-error" not in scan
+        if output.endswith("sarif"):
+            assert scan["with"]["exit-code"] == "1"
+            assert scan["with"]["severity"] == "CRITICAL,HIGH"
+        else:
+            assert scan["with"]["format"] == "cyclonedx"
+    for script in ("compose_smoke.py", "release_manifest.py"):
+        command = next(step["run"] for step in steps if script in step.get("run", ""))
+        assert '--ui-image "${IMAGE_NAME}-ui@${{ steps.release-ui.outputs.digest }}"' in command
 
 
 def test_the_vulnerability_gate_stays_fail_closed():

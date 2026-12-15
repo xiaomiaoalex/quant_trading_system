@@ -1,8 +1,7 @@
 name: Release Build
 
-# The image is built once per successful CI Gate run on main and pushed by
-# commit SHA.  The digest recorded in the release manifest is the only image
-# the Demo deployment overlay accepts.
+# The runtime and console are published together after CI Gate on main.
+# Deployment uses only the two independent references in the release manifest.
 #
 # Pull requests build the image without pushing and without any release
 # credentials; they cannot publish a digest or a release manifest.
@@ -42,7 +41,9 @@ jobs:
     if: >-
       github.event_name == 'pull_request' ||
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -134,6 +135,21 @@ jobs:
           sbom: ${{ env.PUBLISH == 'true' }}
           provenance: ${{ env.PUBLISH == 'true' && 'mode=max' || 'false' }}
 
+      - name: Build the release console
+        id: release-ui
+        uses: docker/build-push-action@v6
+        with:
+          context: Frontend
+          file: Frontend/Dockerfile.preview
+          push: ${{ env.PUBLISH == 'true' }}
+          load: ${{ env.PUBLISH != 'true' }}
+          tags: ${{ env.IMAGE_NAME }}-ui:${{ env.SOURCE_SHA }}
+          labels: |
+            org.opencontainers.image.revision=${{ env.SOURCE_SHA }}
+            org.opencontainers.image.version=${{ env.SOURCE_SHA }}
+          sbom: ${{ env.PUBLISH == 'true' }}
+          provenance: ${{ env.PUBLISH == 'true' && 'mode=max' || 'false' }}
+
       - name: Download CI evidence from the triggering run
         if: env.PUBLISH == 'true'
         uses: actions/download-artifact@v4
@@ -179,6 +195,30 @@ jobs:
         continue-on-error: true
         run: python scripts/summarize_trivy_sarif.py reports/trivy.sarif
 
+      - name: Generate the console SBOM
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          image-ref: ${{ env.PUBLISH == 'true' && format('{0}-ui@{1}', env.IMAGE_NAME, steps.release-ui.outputs.digest) || format('{0}-ui:{1}', env.IMAGE_NAME, env.SOURCE_SHA) }}
+          format: cyclonedx
+          output: reports/ui-sbom.cdx.json
+          version: v0.70.0
+
+      - name: Gate the console image
+        id: ui-scan-gate
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          image-ref: ${{ env.PUBLISH == 'true' && format('{0}-ui@{1}', env.IMAGE_NAME, steps.release-ui.outputs.digest) || format('{0}-ui:{1}', env.IMAGE_NAME, env.SOURCE_SHA) }}
+          format: sarif
+          output: reports/ui-trivy.sarif
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: true
+          version: v0.70.0
+
+      - name: Show console vulnerability details when the gate fails
+        if: failure() && steps.ui-scan-gate.outcome == 'failure'
+        run: python scripts/summarize_trivy_sarif.py reports/ui-trivy.sarif
+
       - name: Upload scan evidence
         # Keep the SARIF report and the SBOM of every run, including pull
         # requests, so a failing scan can be audited without re-running it.
@@ -189,6 +229,8 @@ jobs:
           path: |
             reports/trivy.sarif
             reports/sbom.cdx.json
+            reports/ui-trivy.sarif
+            reports/ui-sbom.cdx.json
           if-no-files-found: warn
 
       - name: Run fixed-digest isolated Compose startup smoke (main releases only)
@@ -196,8 +238,18 @@ jobs:
         run: |
           python scripts/compose_smoke.py \
             --image "${IMAGE_NAME}@${{ steps.build.outputs.digest }}" \
+            --ui-image "${IMAGE_NAME}-ui@${{ steps.release-ui.outputs.digest }}" \
+            --commit "$SOURCE_SHA" \
             --require-digest \
             --evidence-dir reports/compose-smoke
+
+      - name: Preserve failed startup evidence
+        if: failure() && env.PUBLISH == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-release-startup
+          path: reports/compose-smoke/compose-smoke.json
+          if-no-files-found: ignore
 
       - name: Generate the release manifest (main releases only)
         if: env.PUBLISH == 'true'
@@ -211,6 +263,9 @@ jobs:
             --workflow release-build \
             --workflow-run "$GITHUB_RUN_ID" \
             --image-digest "${IMAGE_NAME}@${{ steps.build.outputs.digest }}" \
+            --ui-image "${IMAGE_NAME}-ui@${{ steps.release-ui.outputs.digest }}" \
+            --ui-sbom reports/ui-sbom.cdx.json \
+            --ui-scan reports/ui-trivy.sarif \
             --tree-clean \
             --junit artifacts/ci/junit-p0.xml \
             --junit artifacts/ci/junit-offline.xml \

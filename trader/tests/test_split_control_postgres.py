@@ -79,3 +79,177 @@ async def test_postgres_console_facts_require_current_execution_lease(monkeypatc
             assert (await facts()).status == "unknown"
         finally:
             await worker.stop()
+
+
+@pytest.fixture
+def demo_bootstrap_env():
+    return {
+        "BINANCE_ENV": "demo",
+        "QTS_ACCOUNT_ID": "binance_spot_demo",
+        "QTS_DR_REQUIRED": "1",
+        "QTS_COMPOSE_PROJECT": "qts_demo_test",
+        "QTS_RELEASE_ID": "demo-test-1",
+        "QTS_RELEASE_COMMIT": "a" * 40,
+        "QTS_RELEASE_IMAGE": "ghcr.io/example/qts@sha256:" + "b" * 64,
+    }
+
+
+async def _bootstrap_demo(pool, mode, env):
+    from scripts.bootstrap_demo_account import bootstrap
+
+    async with pool.acquire() as connection:
+        return await bootstrap(mode, connection=connection, environ=env)
+
+
+@pytest.mark.asyncio
+async def test_demo_bootstrap_empty_schema_verify_never_initializes_and_seed_rolls_back(
+    demo_bootstrap_env, monkeypatch
+):
+    from scripts import bootstrap_demo_account as demo
+    from trader.tests.test_phase6_independent_postgres import task_schema
+
+    async with task_schema() as (_, pool):
+        run = partial(_bootstrap_demo, pool, env=demo_bootstrap_env)
+        with pytest.raises(demo.BootstrapRefused, match="TRADING_SCHEMA_MISMATCH"):
+            await run("verify")
+        assert await pool.fetchval("SELECT to_regclass('trading_schema_migrations')") is None
+
+        async def fail_after_write(connection, reason):
+            assert await connection.fetchval("SELECT count(*) FROM trading_commands") == 1
+            raise RuntimeError("injected failure before commit")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(demo, "_verify", fail_after_write)
+            with pytest.raises(RuntimeError, match="injected failure"):
+                await run("seed")
+        assert await pool.fetchval("SELECT to_regclass('trading_accounts')") is None
+        assert (await run("seed"))["new_risk_blocked"] is True
+        assert (await run("verify"))["status"] == "QUEUED"
+
+
+@pytest.mark.asyncio
+async def test_demo_bootstrap_retry_after_preexisting_sequence_advanced_on_rollback(
+    demo_bootstrap_env, monkeypatch
+):
+    from scripts import bootstrap_demo_account as demo
+
+    async with pg_store() as (_, pool):
+        env = demo_bootstrap_env
+
+        async def fail_after_nextval(connection, reason):
+            assert await connection.fetchval("SELECT seq FROM trading_outbox") == 1
+            raise RuntimeError("rollback with existing sequence")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(demo, "_verify", fail_after_nextval)
+            with pytest.raises(RuntimeError, match="rollback with existing sequence"):
+                await _bootstrap_demo(pool, "seed", env)
+        assert await pool.fetchval("SELECT count(*) FROM trading_accounts") == 0
+        await _bootstrap_demo(pool, "seed", env)
+        assert await pool.fetchval("SELECT seq FROM trading_outbox") > 1
+        assert (await _bootstrap_demo(pool, "verify", env))["new_risk_blocked"] is True
+
+
+@pytest.mark.asyncio
+async def test_demo_bootstrap_single_winner_and_read_only_verify_after_control_delivery(
+    demo_bootstrap_env,
+):
+    from scripts.bootstrap_demo_account import BootstrapRefused
+
+    async with pg_store() as (store, pool):
+        run = partial(_bootstrap_demo, pool, env=demo_bootstrap_env)
+        results = await asyncio.gather(run("seed"), run("seed"), return_exceptions=True)
+        assert sum(isinstance(result, BootstrapRefused) for result in results) == 1
+        seeded = next(result for result in results if isinstance(result, dict))
+        assert seeded["outbox_delivered"] is False
+        with pytest.raises(BootstrapRefused):
+            await run("seed")
+        assert await run("verify") == {**seeded, "mode": "verify"}
+        account = demo_bootstrap_env["QTS_ACCOUNT_ID"]
+        service = TradingService(store, NoExchangeIO(), clock=Clock(), defer_send=True)
+        state = await store.read(account)
+        assert state.version == 1 and state.control["new_risk_blocked"] is True
+        assert list(state.commands) == [seeded["command_id"]]
+        assert state.commands[seeded["command_id"]].status == "QUEUED"
+        assert "NEW_RISK_BLOCKED" in (await service.risk_view(account)).reasons
+        assert await read_execution_lease(pool, f"trading:{account}") is None
+
+        async def notify(event):
+            assert event["event_type"] == "control.requested"
+            assert event["trace_id"] == seeded["command_id"]
+            assert event["payload"]["action"] == "BLOCK_NEW_RISK"
+
+        assert await service.dispatch_outbox(account, notify) == 1
+        assert await run("verify") == {**seeded, "mode": "verify", "outbox_delivered": True}
+        assert await store.read(account) == state
+        assert await store.pending_outbox(account) == []
+
+
+@pytest.mark.asyncio
+async def test_demo_bootstrap_rejects_unsafe_identity_and_changed_binding(demo_bootstrap_env):
+    from scripts.bootstrap_demo_account import BootstrapRefused
+
+    async with pg_store() as (_, pool):
+        for key, value in {
+            "BINANCE_ENV": "testnet",
+            "BINANCE_API_KEY_FILE": "/not-read",
+            "BINANCE_SECRET_KEY": " ",
+            "QTS_ACCOUNT_ID": "binance_spot",
+            "QTS_DR_REQUIRED": "0",
+            "QTS_COMPOSE_PROJECT": "qts_demoother",
+            "QTS_RELEASE_ID": "",
+            "QTS_RELEASE_COMMIT": "a" * 39,
+            "QTS_RELEASE_IMAGE": "ghcr.io/example/qts:latest",
+        }.items():
+            with pytest.raises(BootstrapRefused):
+                await _bootstrap_demo(pool, "seed", {**demo_bootstrap_env, key: value})
+        await _bootstrap_demo(pool, "seed", demo_bootstrap_env)
+        for key, value in {
+            "QTS_COMPOSE_PROJECT": "qts_demo",
+            "QTS_RELEASE_ID": "demo-test-2",
+            "QTS_RELEASE_COMMIT": "c" * 40,
+            "QTS_RELEASE_IMAGE": "ghcr.io/example/qts@sha256:" + "d" * 64,
+        }.items():
+            changed = {**demo_bootstrap_env, key: value}
+            with pytest.raises(BootstrapRefused, match="BOOTSTRAP_FACT_MISMATCH"):
+                await _bootstrap_demo(pool, "verify", changed)
+            with pytest.raises(BootstrapRefused):
+                await _bootstrap_demo(pool, "seed", changed)
+        assert (await _bootstrap_demo(pool, "verify", demo_bootstrap_env))["ok"]
+
+
+@pytest.mark.asyncio
+async def test_demo_bootstrap_refuses_foreign_expired_lease_and_other_account(demo_bootstrap_env):
+    from scripts.bootstrap_demo_account import BootstrapRefused
+
+    async with pg_store() as (store, pool):
+        run = partial(_bootstrap_demo, pool, env=demo_bootstrap_env)
+        token = await store.acquire_lease("trading:other", "other", lease_seconds=-1)
+        with pytest.raises(BootstrapRefused, match="UNEXPECTED_TRADING_FACTS"):
+            await run("seed")
+        assert await pool.fetchval("SELECT count(*) FROM trading_accounts") == 0
+        await store.release_lease("trading:other", "other", token)
+        await run("seed")
+        token = await store.acquire_lease("trading:other", "other")
+        with pytest.raises(BootstrapRefused, match="UNEXPECTED_TRADING_FACTS"):
+            await run("verify")
+        await store.release_lease("trading:other", "other", token)
+        service = TradingService(store, NoExchangeIO(), clock=Clock(), defer_send=True)
+        await service.control("another", "other", "BLOCK_NEW_RISK")
+        with pytest.raises(BootstrapRefused, match="BOOTSTRAP_FACT_COUNT_INVALID"):
+            await run("verify")
+
+
+@pytest.mark.asyncio
+async def test_demo_bootstrap_refuses_queued_resume_even_while_blocked(demo_bootstrap_env):
+    from scripts.bootstrap_demo_account import BootstrapRefused
+
+    async with pg_store() as (store, pool):
+        run = partial(_bootstrap_demo, pool, env=demo_bootstrap_env)
+        await run("seed")
+        account = demo_bootstrap_env["QTS_ACCOUNT_ID"]
+        service = TradingService(store, NoExchangeIO(), clock=Clock(), defer_send=True)
+        assert (await service.control("resume", account, "RESUME_NEW_RISK")).status == "QUEUED"
+        assert (await store.read(account)).control["new_risk_blocked"] is True
+        with pytest.raises(BootstrapRefused, match="BOOTSTRAP_FACT_COUNT_INVALID"):
+            await run("verify")

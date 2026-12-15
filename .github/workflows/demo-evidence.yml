@@ -59,6 +59,7 @@ concurrency:
 
 jobs:
   collect:
+    if: github.event.repository.private && github.ref == 'refs/heads/main'
     name: Collect Demo Evidence
     runs-on: [self-hosted, qts-demo]
     timeout-minutes: 1560
@@ -111,6 +112,7 @@ jobs:
             --commit "$RELEASE_COMMIT" \
             --digest "$RELEASE_IMAGE_DIGEST" \
             --release-id "$RELEASE_ID" \
+            --github-env "$GITHUB_ENV" \
             --run-json-out "$RELEASE_EVIDENCE_DIR/release-build-run.json" \
             --json-out "$RELEASE_EVIDENCE_DIR/provenance.json"
 
@@ -191,6 +193,7 @@ jobs:
             --expected-release-id "$QTS_RELEASE_ID" \
             --expected-commit "$QTS_RELEASE_COMMIT" \
             --expected-digest "${QTS_RELEASE_IMAGE#*@}" \
+            --expected-ui-digest "$QTS_UI_DIGEST" --web-url http://127.0.0.1:18091 \
             --output artifacts/demo/release-binding.json
 
       - name: Enforce the strict release observation gate
@@ -210,6 +213,7 @@ jobs:
             --expected-release-id "$RELEASE_ID" \
             --expected-commit "$RELEASE_COMMIT" \
             --expected-digest "$RELEASE_IMAGE_DIGEST" \
+            --expected-ui-digest "$QTS_UI_DIGEST" \
             --json-out artifacts/demo/observation-summary.json
 
       - name: Upload Demo evidence

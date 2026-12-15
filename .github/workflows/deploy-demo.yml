@@ -2,8 +2,9 @@ name: Deploy Demo (Dry Run by Default)
 
 # Manual, protected-environment workflow.  The default path never connects to
 # a Demo host: it verifies the release manifest, runs the non-host preflight
-# and renders the merged Compose configuration.  The actual deploy job only
-# runs on the dedicated self-hosted Demo runner when the operator explicitly
+# and, for private repositories, renders the merged Compose configuration.
+# Public personal repositories only issue a protected, owner-approved pull
+# request for the host. The private runner job runs only when the operator
 # sets dry_run=false and confirm_deploy=true under the protected `demo`
 # environment (required reviewers are configured in GitHub, not in this file).
 #
@@ -21,6 +22,12 @@ name: Deploy Demo (Dry Run by Default)
 on:
   workflow_dispatch:
     inputs:
+      deploy_mode:
+        description: "bootstrap: blocked console only; activate: first execution; upgrade: existing stack"
+        required: true
+        default: bootstrap
+        type: choice
+        options: [bootstrap, activate, upgrade]
       release_build_run_id:
         description: "Release Build workflow run id that produced the manifest"
         required: true
@@ -58,17 +65,21 @@ concurrency:
 
 jobs:
   preflight:
+    if: github.event.repository.private && github.ref == 'refs/heads/main'
     name: Release Preflight (No Host Connection)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: demo
     steps:
-      - name: Checkout the trusted default branch for the verifier
+      - &trusted-checkout
+        name: Checkout the trusted default branch for the verifier
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
 
-      - name: Validate the operator inputs
+      - &validate-inputs
+        name: Validate the operator inputs
         env:
           RELEASE_BUILD_RUN_ID: ${{ inputs.release_build_run_id }}
           RELEASE_COMMIT: ${{ inputs.commit }}
@@ -82,7 +93,8 @@ jobs:
           [[ "$RELEASE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "RELEASE_ID_INVALID" >&2; exit 1; }
           echo "Operator inputs validated."
 
-      - name: Download the release manifest from the build run
+      - &download-release
+        name: Download the release manifest from the build run
         uses: actions/download-artifact@v4
         with:
           run-id: ${{ inputs.release_build_run_id }}
@@ -91,9 +103,9 @@ jobs:
           # Outside the checkout directory: the next checkout cleans the
           # workspace and would otherwise delete the downloaded evidence.
           path: ${{ runner.temp }}/qts-release
-          if-no-files-found: error
 
-      - name: Verify release build provenance and manifest binding
+      - &verify-release
+        name: Verify release build provenance and manifest binding
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_BUILD_RUN_ID: ${{ inputs.release_build_run_id }}
@@ -110,6 +122,7 @@ jobs:
             --commit "$RELEASE_COMMIT" \
             --digest "$RELEASE_IMAGE_DIGEST" \
             --release-id "$RELEASE_ID" \
+            --github-env "$GITHUB_ENV" \
             --run-json-out "$RELEASE_EVIDENCE_DIR/release-build-run.json" \
             --json-out "$RELEASE_EVIDENCE_DIR/provenance.json"
 
@@ -117,10 +130,15 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.commit }}
+          persist-credentials: false
 
       - name: Fail-closed release preflight (host evidence deferred)
         env: &demo-env
           BINANCE_ENV: demo
+          COMPOSE_DISABLE_ENV_FILE: "1"
+          QTS_DEPLOY_MODE: ${{ inputs.deploy_mode }}
+          QTS_DEMO_WEB_PORT: "18091"
+          QTS_ORIGIN: http://127.0.0.1:18091
           QTS_COMPOSE_PROJECT: ${{ vars.QTS_DEMO_COMPOSE_PROJECT }}
           QTS_DEMO_CONTROL_PORT: ${{ vars.QTS_DEMO_CONTROL_PORT }}
           QTS_RELEASE_ID: ${{ inputs.release_id }}
@@ -129,7 +147,6 @@ jobs:
           QTS_EXPECTED_DIGEST: ${{ inputs.image_digest }}
           QTS_PREVIOUS_IMAGE_DIGEST: ${{ vars.QTS_DEMO_PREVIOUS_IMAGE_DIGEST }}
           QTS_POSTGRES_IMAGE: ${{ vars.QTS_DEMO_POSTGRES_IMAGE }}
-          QTS_ALERT_IMAGE: ${{ vars.QTS_DEMO_ALERT_IMAGE }}
           POSTGRES_PASSWORD: ${{ secrets.DEMO_POSTGRES_PASSWORD }}
           QTS_PASSWORD_HASH: ${{ secrets.DEMO_CONTROL_PASSWORD_HASH }}
           QTS_ALERT_SIGNING_SECRET: ${{ secrets.DEMO_ALERT_SIGNING_SECRET }}
@@ -138,10 +155,16 @@ jobs:
           QTS_ACCOUNT_ID: ${{ vars.QTS_DEMO_ACCOUNT_ID }}
           QTS_SYMBOLS: ${{ vars.QTS_DEMO_SYMBOLS }}
           QTS_INSTRUMENTS: ${{ vars.QTS_DEMO_INSTRUMENTS }}
-          QTS_STRATEGY_MODULE: ${{ vars.QTS_DEMO_STRATEGY_MODULE }}
-          QTS_STRATEGY_WARMUP_EVENTS: ${{ vars.QTS_DEMO_STRATEGY_WARMUP_EVENTS }}
-          QTS_EXTERNAL_ALERT_WEBHOOK_URL: ${{ vars.QTS_DEMO_EXTERNAL_ALERT_WEBHOOK_URL }}
-          QTS_EXTERNAL_ALERT_HEARTBEAT_URL: ${{ vars.QTS_DEMO_EXTERNAL_ALERT_HEARTBEAT_URL }}
+          QTS_DEPLOYMENT_ID: ${{ inputs.deploy_mode != 'bootstrap' && vars.QTS_DEMO_DEPLOYMENT_ID || '' }}
+          QTS_STRATEGY_MODULE: ${{ inputs.deploy_mode != 'bootstrap' && vars.QTS_DEMO_STRATEGY_MODULE || '' }}
+          QTS_STRATEGY_WARMUP_EVENTS: ${{ inputs.deploy_mode != 'bootstrap' && vars.QTS_DEMO_STRATEGY_WARMUP_EVENTS || '' }}
+          QTS_EXTERNAL_ALERT_WEBHOOK_URL: ${{ secrets.DEMO_EXTERNAL_ALERT_WEBHOOK_URL }}
+          QTS_EXTERNAL_ALERT_HEARTBEAT_URL: ${{ secrets.DEMO_EXTERNAL_ALERT_HEARTBEAT_URL }}
+          QTS_S3_ENDPOINT_URL: ${{ vars.QTS_DEMO_S3_ENDPOINT_URL }}
+          QTS_S3_BUCKET: ${{ vars.QTS_DEMO_S3_BUCKET }}
+          QTS_S3_PREFIX: quant-trading/
+          QTS_S3_ACCESS_KEY: ${{ inputs.deploy_mode != 'bootstrap' && secrets.DEMO_S3_ACCESS_KEY || '' }}
+          QTS_S3_SECRET_KEY: ${{ inputs.deploy_mode != 'bootstrap' && secrets.DEMO_S3_SECRET_KEY || '' }}
           QTS_DR_REQUIRED: "1"
           QTS_DR_EVIDENCE_PATH: ${{ vars.QTS_DEMO_DR_EVIDENCE_PATH }}
           QTS_DR_EVIDENCE_DIR: ${{ vars.QTS_DEMO_DR_EVIDENCE_DIR }}
@@ -151,8 +174,8 @@ jobs:
           QTS_SCHEMA_VERSION: ${{ vars.QTS_DEMO_SCHEMA_VERSION }}
           QTS_SCHEMA_COMPAT_EVIDENCE_PATH: ${{ vars.QTS_DEMO_SCHEMA_COMPAT_EVIDENCE_PATH }}
           QTS_ROLLBACK_COMPAT_EVIDENCE_PATH: ${{ vars.QTS_DEMO_ROLLBACK_COMPAT_EVIDENCE_PATH }}
-          BINANCE_API_KEY_FILE_PATH: ${{ vars.QTS_DEMO_API_KEY_FILE }}
-          BINANCE_SECRET_KEY_FILE_PATH: ${{ vars.QTS_DEMO_SECRET_KEY_FILE }}
+          BINANCE_API_KEY_FILE_PATH: ${{ inputs.deploy_mode != 'bootstrap' && vars.QTS_DEMO_API_KEY_FILE || '' }}
+          BINANCE_SECRET_KEY_FILE_PATH: ${{ inputs.deploy_mode != 'bootstrap' && vars.QTS_DEMO_SECRET_KEY_FILE || '' }}
           RELEASE_EVIDENCE_DIR: ${{ runner.temp }}/qts-release
         run: |
           set -euo pipefail
@@ -183,10 +206,58 @@ jobs:
           path: ${{ runner.temp }}/qts-release
           if-no-files-found: warn
 
+  personal-release:
+    name: Verify personal release without host credentials
+    if: >-
+      github.event.repository.visibility == 'public' &&
+      github.event.repository.owner.type == 'User' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      manifest_sha: ${{ steps.binding.outputs.manifest_sha }}
+    steps:
+      - *trusted-checkout
+      - *validate-inputs
+      - *download-release
+      - *verify-release
+      - name: Check current main and record dry-run boundary
+        id: binding
+        env:
+          COMMIT: ${{ inputs.commit }}
+          MODE: ${{ inputs.deploy_mode }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_SHA" = "$COMMIT"
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          [[ "$MODE" =~ ^(bootstrap|activate|upgrade)$ ]]
+          echo "manifest_sha=$(sha256sum "$RUNNER_TEMP/qts-release/release-manifest.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "Release verified. No host settings, DR, execution or deployment verified."
+
+  approve-pull:
+    name: Demo pull ${{ inputs.deploy_mode }} ${{ needs.personal-release.outputs.manifest_sha }}
+    needs: [personal-release]
+    if: ${{ !inputs.dry_run && inputs.confirm_deploy }}
+    environment: demo
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Record one owner decision in GitHub's authenticated job metadata
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_ACTOR" = "$GITHUB_REPOSITORY_OWNER"
+          echo "Owner approval recorded. The host must still pass local gates; nothing deployed here."
+
   deploy:
     name: Apply on the Dedicated Demo Runner
-    if: ${{ !inputs.dry_run && inputs.confirm_deploy }}
+    if: ${{ github.event.repository.private && github.ref == 'refs/heads/main' && !inputs.dry_run && inputs.confirm_deploy }}
     needs: [preflight]
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     runs-on: [self-hosted, qts-demo]
     timeout-minutes: 30
     environment: demo
@@ -195,6 +266,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
 
       - name: Validate the operator inputs
         env:
@@ -236,6 +308,7 @@ jobs:
             --commit "$RELEASE_COMMIT" \
             --digest "$RELEASE_IMAGE_DIGEST" \
             --release-id "$RELEASE_ID" \
+            --github-env "$GITHUB_ENV" \
             --run-json-out "$RELEASE_EVIDENCE_DIR/release-build-run.json" \
             --json-out "$RELEASE_EVIDENCE_DIR/provenance.json"
 
@@ -243,6 +316,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.commit }}
+          persist-credentials: false
 
       - name: Fail-closed preflight with host-local evidence
         env: *demo-env
@@ -253,6 +327,7 @@ jobs:
             --json-out "$RELEASE_EVIDENCE_DIR/preflight-host.json"
 
       - name: Pre-deploy risk, convergence and single-owner gate
+        if: inputs.deploy_mode == 'upgrade'
         env: *demo-env
         run: |
           set -euo pipefail
@@ -266,17 +341,32 @@ jobs:
             --expected-release-id "$QTS_RELEASE_ID" \
             --expected-commit "$QTS_RELEASE_COMMIT" \
             --expected-digest "${QTS_RELEASE_IMAGE#*@}" \
+            --expected-ui-digest "$QTS_UI_DIGEST" --web-url "$QTS_ORIGIN" \
             --output artifacts/deploy/pre-gate.json
 
+      - name: Authenticate read-only image pulls
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: First installation or separately approved activation
+        if: inputs.deploy_mode == 'bootstrap' || inputs.deploy_mode == 'activate'
+        env: *demo-env
+        run: python -m scripts.demo_install --apply --output artifacts/deploy/first-install.json
+
       - name: Deploy the verified digest
+        if: inputs.deploy_mode == 'upgrade'
         env: *demo-env
         run: |
           set -euo pipefail
-          docker compose -f compose.yml -f deploy/compose.demo.yml pull postgres control execution research history backup alert-sink
-          docker compose -f compose.yml -f deploy/compose.demo.yml up -d --no-build
+          docker compose -f compose.yml -f deploy/compose.demo.yml pull postgres control execution research history backup alert-sink web
+          docker compose -f compose.yml -f deploy/compose.demo.yml up -d --no-build --pull never
           docker compose -f compose.yml -f deploy/compose.demo.yml ps
 
       - name: Post-deploy health, readiness and accounting gate
+        if: inputs.deploy_mode != 'bootstrap'
         env: *demo-env
         run: |
           set -euo pipefail
@@ -291,6 +381,7 @@ jobs:
             --expected-release-id "$QTS_RELEASE_ID" \
             --expected-commit "$QTS_RELEASE_COMMIT" \
             --expected-digest "${QTS_RELEASE_IMAGE#*@}" \
+            --expected-ui-digest "$QTS_UI_DIGEST" --web-url "$QTS_ORIGIN" \
             --wait-timeout "${QTS_DEPLOY_POST_GATE_TIMEOUT_SECONDS:-600}" \
             --poll-interval "${QTS_DEPLOY_POST_GATE_POLL_SECONDS:-15}" \
             --output artifacts/deploy/post-gate.json

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
+import pytest
+
 from scripts.deploy_gate import collect_db_facts, evaluate, parse_boolean, parse_count, run_gate
 
 DIGEST = "sha256:" + "a" * 64
+UI_DIGEST = "sha256:" + "b" * 64
 COMMIT = "c6fe450260eeb59d46c9caee591fb1625510b443"
 RELEASE_ID = "rel-1"
 
@@ -162,6 +167,111 @@ def test_missing_facts_fail_closed():
 def test_unknown_new_risk_state_fails_closed():
     errors = _errors("pre", facts=_facts(new_risk_blocked=None))
     assert "NEW_RISK_STATE_UNKNOWN" in errors
+
+
+def _web_gate(mode="post"):
+    containers = _containers()
+    containers["alert-sink"] = dict(deepcopy(containers["control"]), name="qts-alert-sink-1")
+    containers["web"] = deepcopy(containers["control"])
+    containers["web"].update(name="qts-web-1", image=f"ghcr.io/example/ui@{UI_DIGEST}")
+    health = _health(trading_ready=False)
+    health["trading"]["body"].update(
+        reasons=["NEW_RISK_BLOCKED"],
+        release={
+            "release_id": RELEASE_ID,
+            "commit": COMMIT,
+            "image_digest": DIGEST,
+            "environment": "demo",
+        },
+    )
+    web = {
+        "root": {
+            "status": 200,
+            "content_type": "text/html",
+            "console_title": True,
+            "root_element": True,
+            "module_src": "/assets/index-12345678.js",
+        },
+        "live": dict(deepcopy(health["live"]), content_type="application/json"),
+        "trading": dict(deepcopy(health["trading"]), content_type="application/json"),
+    }
+    return {
+        "mode": mode,
+        "containers": containers,
+        "health": health,
+        "web": web,
+        "facts": _facts(),
+        "expected_release_id": RELEASE_ID,
+        "expected_commit": COMMIT,
+        "expected_digest": DIGEST,
+        "expected_ui_digest": UI_DIGEST,
+    }
+
+
+def test_web_pre_checks_current_proxy_not_the_incoming_release():
+    gate = _web_gate("pre")
+    gate.update(
+        expected_release_id="next",
+        expected_commit="1" * 40,
+        expected_digest="sha256:" + "c" * 64,
+        expected_ui_digest="sha256:" + "d" * 64,
+    )
+    assert evaluate(**gate) == []
+    gate["web"]["trading"]["body"]["release"]["release_id"] = "next"
+    assert "WEB_RUNTIME_IDENTITY_MISMATCH:release_id" in evaluate(**gate)
+
+
+@pytest.mark.parametrize("mode", ["pre", "post"])
+def test_web_gate_requires_running_healthy_web_and_real_proxy(mode):
+    gate = _web_gate(mode)
+    gate["containers"]["web"].update(running=False, health="starting")
+    gate["web"]["live"]["body"] = {"status": "unavailable"}
+    gate["web"]["root"]["module_src"] = "/src/main.tsx"
+    errors = evaluate(**gate)
+    assert "CONTAINER_NOT_RUNNING:web" in errors
+    assert "CONTAINER_NOT_HEALTHY:web:starting" in errors
+    assert "WEB_HEALTH_LIVE_INVALID" in errors
+    assert "WEB_SPA_INVALID" in errors
+    gate["containers"].pop("web")
+    gate.pop("web")
+    errors = evaluate(**gate)
+    assert "CONTAINER_MISSING:web" in errors
+    assert "WEB_HEALTH_MISSING" in errors
+
+
+def test_web_post_requires_independent_immutable_image_and_all_labels():
+    gate = _web_gate()
+    assert evaluate(**gate) == []
+    web = gate["containers"]["web"]
+    web["labels"] = {
+        "com.qts.release.id": "other",
+        "com.qts.release.commit": "f" * 40,
+        "com.qts.environment": "prod",
+    }
+    for image in ("ui:latest", f"ui@{DIGEST}", UI_DIGEST):
+        web["image"] = image
+        errors = evaluate(**gate)
+        assert "LABEL_RELEASE_ID_MISMATCH:web" in errors
+        assert "LABEL_RELEASE_COMMIT_MISMATCH:web" in errors
+        assert "LABEL_ENVIRONMENT_MISMATCH:web" in errors
+        assert "IMAGE_DIGEST_MISMATCH:web" in errors
+
+
+@pytest.mark.parametrize("blocked", [None, False, "true"])
+def test_web_post_requires_persistent_new_risk_block(blocked):
+    gate = _web_gate()
+    gate["facts"]["new_risk_blocked"] = blocked
+    code = "NEW_RISK_STATE_UNKNOWN" if blocked is None else "NEW_RISK_NOT_BLOCKED"
+    assert code in evaluate(**gate)
+
+
+def test_web_post_rejects_other_trading_blocks_and_wrong_control_identity():
+    gate = _web_gate()
+    gate["web"]["trading"]["body"]["reasons"].append("ACCOUNT_SNAPSHOT_STALE")
+    assert "WEB_HEALTH_TRADING_NOT_READY" in evaluate(**gate)
+    gate = _web_gate()
+    gate["health"]["trading"]["body"]["release"]["commit"] = "0" * 40
+    assert evaluate(**gate)
 
 
 def test_psql_boolean_and_count_parsing():
