@@ -375,3 +375,38 @@ def test_personal_workflow_keeps_public_repo_off_self_hosted_runners():
         assert "github.ref == 'refs/heads/main'" in job["if"]
     commands = [step.get("run", "") for step in jobs["deploy"]["steps"]]
     assert sum("--expected-ui-digest" in text for text in commands) == 2
+
+
+def test_personal_pull_checks_only_the_current_main_commit_ref(monkeypatch):
+    from scripts import apply_demo_pull as pull
+
+    commit = "a" * 40
+    reference = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": commit}}
+
+    def api(repository, path):
+        assert repository == "owner/repo"
+        assert path == "/git/ref/heads/main"
+        return reference
+
+    monkeypatch.setattr(pull, "_api", api)
+    assert pull._current_main("owner/repo") == commit
+    for invalid in (
+        {"ref": "refs/tags/main"},
+        {"object": {"type": "tag", "sha": commit}},
+        {"object": {"type": "commit", "sha": commit[:7]}},
+        {"object": {}},
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(pull, "_api", lambda *_, invalid=invalid: reference | invalid)
+            with pytest.raises(pull.Refused, match="CLEAN_CURRENT_MAIN_REQUIRED"):
+                pull._current_main("owner/repo")
+
+    def local_git(command, **kwargs):
+        if command == ["git", "rev-parse", "HEAD"]:
+            return "b" * 40
+        assert command == ["git", "status", "--porcelain"]
+        return b""
+
+    monkeypatch.setattr(pull.subprocess, "check_output", local_git)
+    with pytest.raises(pull.Refused, match="CLEAN_CURRENT_MAIN_REQUIRED"):
+        pull.verify("owner/repo", 42, "bootstrap", b"{}")

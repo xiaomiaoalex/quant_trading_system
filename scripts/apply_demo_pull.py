@@ -107,12 +107,27 @@ def _api(repository: str, path: str) -> Any:
         return json.load(response)
 
 
+def _current_main(repository: str) -> str:
+    reference = _api(repository, "/git/ref/heads/main")
+    target = reference.get("object") or {}
+    commit = target.get("sha")
+    if not (
+        reference.get("ref") == "refs/heads/main"
+        and target.get("type") == "commit"
+        and isinstance(commit, str)
+        and re.fullmatch(r"[0-9a-f]{40}", commit)
+    ):
+        raise Refused("CLEAN_CURRENT_MAIN_REQUIRED")
+    return commit
+
+
 def verify(repository: str, run_id: int, mode: str, raw: bytes) -> tuple[dict, float]:
     if not re.fullmatch(r"[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+", repository) or run_id < 1:
         raise Refused("INVALID_PULL_TARGET")
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    if subprocess.check_output(["git", "status", "--porcelain"]) or (
-        _api(repository, "/commits/main")["sha"] != commit
+    if (
+        subprocess.check_output(["git", "status", "--porcelain"])
+        or _current_main(repository) != commit
     ):
         raise Refused("CLEAN_CURRENT_MAIN_REQUIRED")
     run_path = f"/actions/runs/{run_id}"

@@ -219,3 +219,11 @@ def test_the_vulnerability_gate_stays_fail_closed():
     assert "severity: CRITICAL,HIGH" in scan
     assert 'exit-code: "1"' in scan, "release must fail on critical/high findings"
     assert "ignore-unfixed: true" in scan
+
+
+def test_console_gateway_uses_a_pinned_runtime_and_matches_the_runbook():
+    dockerfile = Path("Frontend/Dockerfile.preview").read_text(encoding="utf-8")
+    stages = re.findall(r"^FROM (\S+)", dockerfile, re.MULTILINE)
+    assert len(stages) == 2
+    assert re.fullmatch(r"nginx:stable-alpine-slim@sha256:[0-9a-f]{64}", stages[-1])
+    assert stages[-1] in Path("docs/BRANCH_PREVIEW_RUNBOOK.md").read_text(encoding="utf-8")
