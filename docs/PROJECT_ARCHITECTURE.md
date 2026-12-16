@@ -1212,14 +1212,17 @@ flowchart TB
 
 **不可变产物与发布**
 
-- `Release Build` 在 `CI Gate` 于 `main` 成功后按触发 commit 构建一次镜像，推送
-  `ghcr.io/<owner>/<repo>:<sha>` 并记录 digest、SBOM（CycloneDX）和漏洞扫描 SARIF。
+- `Release Build` 仅在本仓库 `main` push 的 `CI Gate` 成功后，按同一 commit 构建正式
+  runtime 与控制台 `ghcr.io/<owner>/<repo>[-ui]:<sha>`，分别记录 digest、SBOM 和扫描 SARIF。
+  双 digest 通过隔离容器启动、SPA、同源代理和 Origin 探针后，才生成 v2 manifest。
   PR 只构建验证，不推送、不生成 release manifest。
 - `scripts/release_manifest.py` 生成 manifest：commit、clean tree、workflow run、镜像 digest、
   CI/runtime constraints 的 SHA-256、schema 版本、JUnit/coverage/前端 dist 的摘要。部署端
   只接受 manifest 中的 digest，禁止 `latest` 或目标机重新 checkout/build。
-- `deploy/compose.demo.yml` 强制 `QTS_COMPOSE_PROJECT`、Demo 专用端口 65432/18090/18085、
-  project 前缀卷，`BINANCE_ENV=demo` 硬编码且不可被 env 文件覆盖，`build: !reset null`
+- `deploy/compose.demo.yml` 强制 `QTS_COMPOSE_PROJECT`、Demo 回环端口 65432/18090/18091/18095
+  （PG/Control/Web/告警）。Web 独立非 root 镜像代理至 `control:8090`，Control 使用
+  `QTS_ORIGIN=http://127.0.0.1:18091`。告警脚本来自 runtime，不挂载宿主代码。
+  采用 project 前缀卷，`BINANCE_ENV=demo` 硬编码且不可被 env 文件覆盖，`build: !reset null`
   禁止重建。基础镜像与 postgres/python 运行镜像均按 digest pin；`pg_dump`/`pg_restore`
   从同一 pinned PostgreSQL 镜像多阶段复制，镜像构建不依赖 apt 网络。
 - `scripts/deploy_preflight.py` 在启动前 fail-closed：非 Demo、默认/缺失凭据、缺失账户/
@@ -1227,9 +1230,15 @@ flowchart TB
   只输出 reason code 与键名，不输出秘密值。远端 dry-run 用 `--no-host-evidence` 延迟
   主机证据检查并标记 `HOST_EVIDENCE_DEFERRED`；self-hosted 部署 job 在启动前执行完整
   预检，二者不能互相冒充。
-- `deploy-demo.yml` 默认 dry-run，不连接主机；实际部署只允许受保护 `demo` 环境的
-  self-hosted runner 手动触发，需 `dry_run=false` 且 `confirm_deploy=true`。部署与 Demo
-  证据工作流共用 `qts-demo-<QTS_COMPOSE_PROJECT>` concurrency 组，同一目标串行。
+- `deploy-demo.yml` 默认 dry-run。执行需 `dry_run=false`、`confirm_deploy=true` 和
+  `demo` 环境人工审批。私有仓库保留专用 runner；公开个人仓库仅用 GitHub 托管 runner
+  核验发布及登记所有者批准。Demo 主机以 `scripts/apply_demo_pull.py` 主动核对 GitHub
+  作业、人工审批、当前 main 及 manifest 文件摘要，持有本地互斥锁并一次性消费批准。
+  不向公开仓库挂接部署 runner，不向 Actions 注入个人部署的运行密钥。
+- 首装只允许空项目，按 PostgreSQL → 无交易凭据的 Control 一次性阻断 → alert-sink、
+  Control、Web 顺序启动。独立 `activate` 必须仍为该首装、DR 和 schema 已就绪、无其他
+  命令或租约，停止写入口后再次核对，才启动其余四服务；`upgrade` 仍需在线旧栈和回滚证据。
+  两条执行路径都不自动恢复新增风险。详见 `CI_CD_RELEASE_RUNBOOK.md` $2.1。
 - 受保护工作流在 checkout `inputs.commit` 或执行带 secrets 的脚本之前必须通过
   `scripts/verify_release_provenance.py`：Release Build run 必须是 `workflow_run` 触发、
   `main`、成功、head SHA 与请求 commit 一致，且 release manifest 绑定一致。

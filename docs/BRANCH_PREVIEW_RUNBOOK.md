@@ -42,8 +42,8 @@
 | 预览标识 | `QTS_PREVIEW_ID` | 例如 `prev-2026-11-12-1` |
 
 基础镜像按 manifest digest 固定（`Frontend/Dockerfile.preview` 内已写死）：
-`nginx@sha256:583b7f2fce1cdb8da5ad5c39ebd3c33b98b87d493190e548bdee1fa8c619c311`
-（2026-11-12 核验为当前 manifest）与
+`nginx:stable-alpine-slim@sha256:2192246648c6f5e77d39051cc572201eca0eb006a4bad0347eeab4768415b682`
+（构建时要求 BusyBox 相关包至少为 1.37.0-r32、zlib 至少为 1.4-r0）与
 `node@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293`。
 不得改用 `latest` 或未固定的 tag。
 

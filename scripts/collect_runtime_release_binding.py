@@ -13,65 +13,148 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import ProxyHandler, build_opener
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.release_binding import normalise_digest  # noqa: E402
-
-DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}$")
-EXPECTED_SERVICES = (
-    "postgres",
-    "alert-sink",
-    "control",
-    "execution",
-    "research",
-    "history",
-    "backup",
+from scripts.release_binding import (  # noqa: E402
+    APP_SERVICES,
+    DIGEST_RE,
+    EXPECTED_SERVICES,
+    LABEL_ENVIRONMENT,
+    LABEL_RELEASE_COMMIT,
+    LABEL_RELEASE_ID,
+    WEB_MODULE_RE,
+    normalise_digest,
+    pinned_digest,
+    valid_ui_digest,
+    validate_web_health,
 )
-APP_SERVICES = ("control", "execution", "research", "history", "backup")
-LABEL_RELEASE_ID = "com.qts.release.id"
-LABEL_RELEASE_COMMIT = "com.qts.release.commit"
-LABEL_ENVIRONMENT = "com.qts.environment"
+
+DEFAULT_WEB_URL = "http://127.0.0.1:18091"
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class _ConsolePage(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_title = False
+        self.console_title = False
+        self.root_element = False
+        self.module_src = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        if tag == "title":
+            self.in_title = True
+        elif tag == "div" and attributes.get("id") == "root":
+            self.root_element = True
+        elif tag == "script" and attributes.get("type") == "module":
+            source = attributes.get("src") or ""
+            if WEB_MODULE_RE.fullmatch(source):
+                self.module_src = source
+
+    def handle_data(self, data: str) -> None:
+        if self.in_title and data.strip() == "Quant Trading Console":
+            self.console_title = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "title":
+            self.in_title = False
+
+
+def _web_origin(web_url: str) -> str:
+    parsed = urlsplit(web_url)
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or not parsed.port
+        or parsed.username is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("Expected an HTTP loopback origin with a port")
+    return web_url.rstrip("/")
+
+
+def validate_release_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if not DIGEST_RE.fullmatch(args.expected_digest):
+        parser.error("--expected-digest must be sha256:<64 hex>")
+    if not valid_ui_digest(args.expected_ui_digest, args.expected_digest):
+        parser.error("--expected-ui-digest must be a distinct sha256:<64 hex>")
+    try:
+        origin = _web_origin(args.web_url)
+    except ValueError:
+        parser.error("--web-url must be an HTTP loopback origin with a port")
+    if origin == args.control_url.rstrip("/"):
+        parser.error("--web-url must not be the Control endpoint")
 
 
 def _run(argv: list[str], *, timeout: float = 60) -> subprocess.CompletedProcess:
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
 
 
-def _http(url: str, *, attempts: int = 5, timeout: float = 5.0) -> dict[str, Any]:
-    opener = build_opener(ProxyHandler({}))
+def _http(
+    url: str, *, attempts: int = 5, timeout: float = 5.0, spa: bool = False
+) -> dict[str, Any]:
+    opener = build_opener(ProxyHandler({}), _NoRedirect())
     last_error = ""
     for attempt in range(1, attempts + 1):
         try:
-            with opener.open(url, timeout=timeout) as response:
-                body = response.read().decode("utf-8")
-                try:
-                    payload = json.loads(body)
-                except ValueError:
-                    payload = {"raw": body[:500]}
-                return {"status": int(response.status), "body": payload}
-        except HTTPError as exc:
             try:
-                payload = json.loads(exc.read().decode("utf-8"))
-            except Exception:
-                payload = {"error": type(exc).__name__}
-            return {"status": int(exc.code), "body": payload}
-        except (URLError, ConnectionError) as exc:
+                response = opener.open(url, timeout=timeout)
+            except HTTPError as exc:
+                response = exc
+            with response:
+                mime = (response.headers or {}).get("Content-Type", "").split(";")[0]
+                content_type = mime.strip().lower()
+                result = {"status": int(response.status), "content_type": content_type}
+                if spa:
+                    page = _ConsolePage()
+                    if response.status == 200 and content_type == "text/html":
+                        page.feed(response.read().decode("utf-8"))
+                        page.close()
+                    return dict(
+                        result,
+                        console_title=page.console_title,
+                        root_element=page.root_element,
+                        module_src=page.module_src,
+                    )
+                payload = json.load(response) if content_type == "application/json" else {}
+                return dict(result, body=payload if isinstance(payload, dict) else {})
+        except ValueError:
+            return {"status": 0, "body": {"error": "INVALID_RESPONSE"}}
+        except (URLError, ConnectionError, TimeoutError) as exc:
             last_error = type(exc).__name__
             if attempt < attempts:
                 time.sleep(0.5)
     return {"status": 0, "body": {"error": last_error or "HTTP_UNAVAILABLE"}}
+
+
+def collect_web_health(web_url: str) -> dict[str, Any]:
+    """Probe one origin without redirects, retaining SPA facts rather than HTML."""
+    origin = _web_origin(web_url)
+    return {
+        "root": _http(origin + "/", spa=True),
+        "live": _http(origin + "/health/live"),
+        "trading": _http(origin + "/health/trading"),
+    }
 
 
 def _docker_inspect(name: str) -> dict[str, Any] | None:
@@ -94,11 +177,13 @@ def collect_containers(project: str) -> dict[str, dict[str, Any]]:
             '{{.Names}}\t{{.Label "com.docker.compose.service"}}',
         ]
     )
+    if result.returncode:
+        raise RuntimeError("CONTAINER_INVENTORY_FAILED")
     containers: dict[str, dict[str, Any]] = {}
     for line in result.stdout.splitlines():
         parts = line.split("\t")
-        if len(parts) != 2:
-            continue
+        if len(parts) != 2 or not all(parts) or parts[1] in containers:
+            raise RuntimeError("CONTAINER_INVENTORY_AMBIGUOUS")
         name, service = parts
         payload = _docker_inspect(name)
         if payload is None:
@@ -131,8 +216,39 @@ def collect_containers(project: str) -> dict[str, dict[str, Any]]:
     return containers
 
 
-def _digest_of(image: str) -> str:
-    return image.rsplit("@", 1)[-1] if "@" in image else ""
+def validate_release_images(
+    containers: dict[str, dict[str, Any]],
+    *,
+    expected_release_id: str,
+    expected_commit: str,
+    expected_digest: str,
+    expected_ui_digest: str | None,
+    expected_environment: str = "demo",
+    app_services: tuple[str, ...] | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    if app_services is None:
+        app_services = (
+            (*APP_SERVICES, "alert-sink") if expected_ui_digest is not None else APP_SERVICES
+        )
+    services: tuple[str, ...] = (
+        (*app_services, "web") if expected_ui_digest is not None else app_services
+    )
+    for service in services:
+        item = containers.get(service) or {}
+        labels = item.get("labels") or {}
+        if labels.get(LABEL_RELEASE_ID) != expected_release_id:
+            errors.append(f"LABEL_RELEASE_ID_MISMATCH:{service}")
+        if str(labels.get(LABEL_RELEASE_COMMIT) or "").lower() != expected_commit.lower():
+            errors.append(f"LABEL_RELEASE_COMMIT_MISMATCH:{service}")
+        if labels.get(LABEL_ENVIRONMENT) != expected_environment:
+            errors.append(f"LABEL_ENVIRONMENT_MISMATCH:{service}")
+        target = expected_ui_digest if service == "web" else expected_digest
+        if not target or pinned_digest(str(item.get("image") or "")) != target:
+            errors.append(f"IMAGE_DIGEST_MISMATCH:{service}")
+    if expected_ui_digest is not None and not valid_ui_digest(expected_ui_digest, expected_digest):
+        errors.append("IMAGE_DIGEST_INVALID:web")
+    return errors
 
 
 def runtime_identity_from_health(health: dict[str, Any]) -> dict[str, Any]:
@@ -165,28 +281,44 @@ def build_binding(
     expected_digest: str,
     expected_environment: str = "demo",
     runtime: dict[str, Any] | None = None,
+    expected_ui_digest: str | None = None,
+    web: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     errors: list[str] = []
-    services = set(containers)
-    for service in EXPECTED_SERVICES:
-        if service not in services:
+    with_web = expected_ui_digest is not None or web is not None
+    services = (*EXPECTED_SERVICES, "web") if with_web else EXPECTED_SERVICES
+    for service in services:
+        if service not in containers:
             errors.append(f"CONTAINER_MISSING:{service}")
     for service, item in sorted(containers.items()):
         if not item.get("present") or not item.get("running"):
             errors.append(f"CONTAINER_NOT_RUNNING:{service}")
         if item.get("health") != "healthy":
             errors.append(f"CONTAINER_NOT_HEALTHY:{service}:{item.get('health')}")
-    for service in APP_SERVICES:
-        item = containers.get(service) or {}
-        labels = item.get("labels") or {}
-        if labels.get(LABEL_RELEASE_ID) != expected_release_id:
-            errors.append(f"LABEL_RELEASE_ID_MISMATCH:{service}")
-        if str(labels.get(LABEL_RELEASE_COMMIT) or "").lower() != expected_commit.lower():
-            errors.append(f"LABEL_RELEASE_COMMIT_MISMATCH:{service}")
-        if labels.get(LABEL_ENVIRONMENT) != expected_environment:
-            errors.append(f"LABEL_ENVIRONMENT_MISMATCH:{service}")
-        if _digest_of(str(item.get("image") or "")) != expected_digest:
-            errors.append(f"IMAGE_DIGEST_MISMATCH:{service}")
+    errors.extend(
+        validate_release_images(
+            containers,
+            expected_release_id=expected_release_id,
+            expected_commit=expected_commit,
+            expected_digest=expected_digest,
+            expected_ui_digest=expected_ui_digest,
+            expected_environment=expected_environment,
+        )
+    )
+    web_errors = []
+    if with_web:
+        if expected_ui_digest is None:
+            errors.append("IMAGE_DIGEST_INVALID:web")
+        if expected_environment != "demo":
+            errors.append("WEB_ENVIRONMENT_NOT_DEMO")
+        web_errors = validate_web_health(
+            web,
+            expected_release_id=expected_release_id,
+            expected_commit=expected_commit,
+            expected_digest=expected_digest,
+            control_health=health,
+        )
+        errors.extend(web_errors)
 
     identity = runtime if isinstance(runtime, dict) else {}
     if not identity:
@@ -210,11 +342,14 @@ def build_binding(
         errors.append("HEALTH_LIVE_NOT_200")
     if ready.get("status") != 200:
         errors.append("HEALTH_READY_NOT_200")
-    if trading.get("status") != 200 or not (trading.get("body") or {}).get("ready"):
+    trading_ready = (
+        trading.get("status") == 200 and (trading.get("body") or {}).get("ready") is True
+    )
+    if not trading_ready:
         errors.append("HEALTH_TRADING_NOT_READY")
 
     return {
-        "schema_version": 1,
+        "schema_version": 2 if with_web else 1,
         "runtime_inspected": True,
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "compose_project": project,
@@ -222,6 +357,7 @@ def build_binding(
         "release_id": expected_release_id,
         "commit": expected_commit.lower(),
         "image_digest": expected_digest,
+        **({"ui_image_digest": expected_ui_digest, "web": web} if with_web else {}),
         "containers": containers,
         "health": health,
         "runtime": identity,
@@ -241,8 +377,8 @@ def build_binding(
             ),
             "labels_match": not any(e.startswith("LABEL_") for e in errors),
             "image_digest_match": not any(e.startswith("IMAGE_DIGEST") for e in errors),
-            "trading_ready": trading.get("status") == 200
-            and bool((trading.get("body") or {}).get("ready")),
+            "trading_ready": trading_ready,
+            **({"web_ready": not web_errors} if with_web else {}),
         },
     }
 
@@ -255,6 +391,8 @@ def collect(
     expected_commit: str,
     expected_digest: str,
     expected_environment: str = "demo",
+    expected_ui_digest: str | None = None,
+    web_url: str | None = None,
 ) -> dict[str, Any]:
     containers = collect_containers(project)
     health = {
@@ -271,6 +409,12 @@ def collect(
         expected_digest=expected_digest,
         expected_environment=expected_environment,
         runtime=runtime_identity_from_health(health),
+        expected_ui_digest=expected_ui_digest,
+        web=(
+            collect_web_health(web_url if web_url is not None else DEFAULT_WEB_URL)
+            if expected_ui_digest is not None or web_url is not None
+            else None
+        ),
     )
 
 
@@ -278,14 +422,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True)
     parser.add_argument("--control-url", default="http://127.0.0.1:18090")
+    parser.add_argument("--web-url", default=DEFAULT_WEB_URL)
     parser.add_argument("--expected-release-id", required=True)
     parser.add_argument("--expected-commit", required=True)
     parser.add_argument("--expected-digest", required=True)
-    parser.add_argument("--expected-environment", default="demo")
+    parser.add_argument("--expected-ui-digest", required=True)
+    parser.add_argument("--expected-environment", choices=("demo",), default="demo")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if not DIGEST_RE.fullmatch(args.expected_digest):
-        raise SystemExit("--expected-digest must be sha256:<64 hex>")
+    validate_release_args(parser, args)
     binding = collect(
         project=args.project,
         control_url=args.control_url,
@@ -293,6 +438,8 @@ def main() -> int:
         expected_commit=args.expected_commit,
         expected_digest=args.expected_digest,
         expected_environment=args.expected_environment,
+        expected_ui_digest=args.expected_ui_digest,
+        web_url=args.web_url,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(binding, indent=2, sort_keys=True) + "\n", encoding="utf-8")

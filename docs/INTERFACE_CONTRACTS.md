@@ -3832,6 +3832,25 @@ evidence 必须是目标主机实际 inspect 得到的运行时绑定。
   `EXECUTION_FENCING_NOT_ALIGNED`、`FACTS_INVALID:<key>`（缺失或不可解析的事实，
   含 `FACTS_INVALID:lease`、`FACTS_INVALID:runtime`）（健康/容器/label/digest 失败码同上）。
 
+**Demo 发布 v2 补充（优先于以下历史单镜像字段）**
+
+- `release-manifest.json` 的 `schema_version=2` 不改变交易库 `schema_version_applied`。
+  `image` 与 `ui_image` 为同仓库 runtime 与 `-ui` 包的完整不可变引用；`image_digest`、
+  `ui_image_digest` 是不同的 `sha256:<64 hex>`。`evidence.ui_sbom`、`evidence.ui_scan`
+  与 `startup_smoke_summary.{ui_image,ui_image_digest_ok,web_ok}` 必须与该发布绑定。
+  旧版报告可历史读取，不准作为本次部署输入。受保护消费端不接受仅上传裸 digest。
+- `deploy-demo.yml` 的 `deploy_mode` 仅接受 `bootstrap`、`activate`、`upgrade`。
+  公开个人路径的审批作业名为 `Demo pull <mode> <manifest 原始字节 SHA256>`，限定
+  main 当前提交、首轮成功、该环境所有者人工批准、一小时内一次。它不是安装成功证据。
+- 首装通过 `TradingService.control` 写唯一 `demo-bootstrap-block-v1`，actor 为
+  `demo-bootstrap`，reason 绑定项目、账户、commit 和版本。PG 审计与阻断位必须同事务成立。
+  `QUEUED` 不等于执行器确认；首装要求 `/health/trading` 为 503，原因集合精确为
+  `ACCOUNT_NOT_RECONCILED`、`NEW_RISK_BLOCKED`、`EXECUTION_INSTANCE_UNAVAILABLE`、
+  `DR_EVIDENCE_MISSING`；首次激活前仅最后一项应消失。
+- 正式 post 和运行时绑定单独检查 Web 镜像、同源 SPA 和代理的 release 身份。v2 绑定
+  增加 `ui_image_digest`、`web.{root,live,trading}`、`checks.web_ready`。正式观察摘要
+  传 `--expected-ui-digest` 以防改用旧七服务报告。健康页不替代登录、交易或 24h 验收。
+
 ### 13.20 父级第 2 轮核验：采集边界、运行时身份、输入注入与 artifact 传递链（2026-11-05）
 
 父级第 2 次核验（F-P1/F-P2/F-P3/F-P5/F-P8）后的可执行契约，取代 13.19 中对应的宽松语义。

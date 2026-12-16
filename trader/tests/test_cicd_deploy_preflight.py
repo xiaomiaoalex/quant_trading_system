@@ -284,6 +284,112 @@ def _release_manifest():
     }
 
 
+def _console_release(files, mode="bootstrap"):
+    ui_digest = "sha256:" + "e" * 64
+    ui_image = "ghcr.io/example/qts-ui@" + ui_digest
+    manifest = _release_manifest()
+    manifest.update(
+        schema_version=2,
+        schema_version_applied=3,
+        ui_image=ui_image,
+        ui_image_digest=ui_digest,
+        image=manifest["startup_smoke_summary"]["image"],
+    )
+    manifest["startup_smoke_summary"].update(
+        ui_image=ui_image, ui_image_digest_ok=True, web_ok=True
+    )
+    for key in ("ui_sbom", "ui_scan"):
+        manifest["evidence"][key] = {"present": True, "sha256": "e" * 64}
+    env = _env(files)
+    env.update(
+        QTS_DEPLOY_MODE=mode,
+        QTS_COMPOSE_PROJECT="qts_demo",
+        QTS_USERNAME="owner",
+        QTS_PASSWORD_HASH="scrypt$" + "a" * 32 + "$" + "b" * 128,
+        QTS_RUNTIME_DIGEST=RELEASE_DIGEST,
+        QTS_DEMO_UI_IMAGE=ui_image,
+        QTS_ORIGIN="http://127.0.0.1:18091",
+        QTS_DEMO_WEB_PORT="18091",
+        QTS_DEMO_CONTROL_PORT="18090",
+        QTS_DR_EVIDENCE_DIR="/srv/qts-demo/dr-evidence",
+        QTS_DR_EVIDENCE_PATH="/srv/qts-demo/dr-evidence/dr-evidence.json",
+        QTS_POSTGRES_IMAGE="postgres:16@" + PREVIOUS_DIGEST,
+    )
+    if mode == "bootstrap":
+        for key in (
+            "QTS_STRATEGY_MODULE",
+            "QTS_STRATEGY_WARMUP_EVENTS",
+            "QTS_BACKUP_OFF_HOST_ATTESTED",
+            "QTS_BACKUP_ATTESTED_BY",
+        ):
+            env.pop(key)
+    else:
+        env.update(
+            QTS_DEPLOYMENT_ID="approved-demo",
+            BINANCE_API_KEY_FILE_PATH="/srv/qts-demo/secrets/api",
+            BINANCE_SECRET_KEY_FILE_PATH="/srv/qts-demo/secrets/secret",
+            QTS_S3_ENDPOINT_URL="https://storage.example.com",
+            QTS_S3_BUCKET="demo",
+            QTS_S3_PREFIX="quant-trading/",
+            QTS_S3_ACCESS_KEY=SECRET_MARKER,
+            QTS_S3_SECRET_KEY=SECRET_MARKER,
+        )
+    if mode != "upgrade":
+        env.pop("QTS_PREVIOUS_IMAGE_DIGEST")
+    return env, manifest
+
+
+def test_bootstrap_keeps_dr_enabled_but_never_assembles_execution(evidence_files):
+    env, manifest = _console_release(evidence_files)
+    report = evaluate(env, release_manifest=manifest, host_evidence=False)
+    assert report.ok, report.errors
+    assert report.to_dict()["deploy_mode"] == "bootstrap"
+    assert "BOOTSTRAP_NOT_TRADING_READY" in {issue.code for issue in report.warnings}
+    for key, value in (
+        ("QTS_DEPLOY_MODE", "unknown"),
+        ("QTS_COMPOSE_PROJECT", "qts-preview"),
+        ("QTS_ACCOUNT_ID", "other"),
+        ("QTS_DR_REQUIRED", "0"),
+        ("QTS_PREVIOUS_IMAGE_DIGEST", PREVIOUS_DIGEST),
+        ("QTS_STRATEGY_MODULE", "trader.strategies.momentum"),
+        ("BINANCE_API_KEY_FILE_PATH", "/keys"),
+        ("QTS_PASSWORD_HASH", "not-scrypt"),
+        ("QTS_DEMO_UI_IMAGE", env["QTS_RELEASE_IMAGE"]),
+        ("QTS_DEMO_WEB_PORT", "18080"),
+        ("QTS_ORIGIN", "http://127.0.0.1:5173"),
+        ("QTS_RUNTIME_DIGEST", PREVIOUS_DIGEST),
+        ("QTS_POSTGRES_IMAGE", "postgres:16"),
+        ("QTS_ACCOUNT_ID", "binance_spot"),
+    ):
+        failed = evaluate(env | {key: value}, release_manifest=manifest, host_evidence=False)
+        assert not failed.ok, key
+        assert SECRET_MARKER not in json.dumps(failed.to_dict())
+    assert not evaluate(env, release_manifest=_release_manifest(), host_evidence=False).ok
+    manifest["startup_smoke_summary"]["web_ok"] = False
+    assert not evaluate(env, release_manifest=manifest, host_evidence=False).ok
+
+
+@pytest.mark.parametrize("mode", ["activate", "upgrade"])
+def test_execution_always_needs_approved_strategy_and_host_dr(mode, evidence_files):
+    env, manifest = _console_release(evidence_files, mode)
+    dry = evaluate(env, release_manifest=manifest, host_evidence=False)
+    assert dry.ok, dry.errors
+    assert not evaluate(env, release_manifest=manifest, host_evidence=True, now_ms=NOW_MS).ok
+    for key in (
+        "QTS_DEPLOYMENT_ID",
+        "QTS_STRATEGY_MODULE",
+        "BINANCE_API_KEY_FILE_PATH",
+        "QTS_S3_SECRET_KEY",
+        "QTS_S3_PREFIX",
+        "QTS_BACKUP_OFF_HOST_ATTESTED",
+    ):
+        assert not evaluate(env | {key: ""}, release_manifest=manifest, host_evidence=False).ok, key
+    if mode == "upgrade":
+        assert not evaluate(
+            env | {"QTS_PREVIOUS_IMAGE_DIGEST": ""}, release_manifest=manifest, host_evidence=False
+        ).ok
+
+
 def test_release_manifest_evidence_is_required(evidence_files):
     report = evaluate(_env(evidence_files), now_ms=NOW_MS, release_manifest=_release_manifest())
     assert report.ok is True
@@ -307,3 +413,236 @@ def test_release_manifest_evidence_is_required(evidence_files):
 def test_manifest_omitted_is_reported_as_a_warning(evidence_files):
     report = evaluate(_env(evidence_files), now_ms=NOW_MS)
     assert any(issue.code == "RELEASE_MANIFEST_NOT_PROVIDED" for issue in report.warnings)
+
+
+def _demo_page(collection, *items):
+    return {"total_count": len(items), collection: list(items)}
+
+
+@pytest.fixture
+def demo_infrastructure(monkeypatch, tmp_path, capsys):
+    import re
+    import subprocess
+    from pathlib import Path
+
+    from scripts import check_demo_infrastructure as tool
+
+    workflow = Path(__file__).resolve().parents[2] / ".github/workflows/deploy-demo.yml"
+    source = workflow.read_text(encoding="utf-8")
+    variables = set(re.findall(r"\bvars\.(\w+)", source))
+    secrets = set(re.findall(r"\bsecrets\.(\w+)", source)) - {"GITHUB_TOKEN"}
+    assert tool.REQUIRED_VARIABLES == variables
+    assert tool.REQUIRED_SECRETS == secrets
+    responses = {
+        "": {"full_name": "owner/repo", "private": True, "visibility": "private"},
+        "/environments/demo": {
+            "name": "demo",
+            "deployment_branch_policy": {
+                "custom_branch_policies": True,
+                "protected_branches": False,
+            },
+            "protection_rules": [
+                {
+                    "type": "required_reviewers",
+                    "prevent_self_review": True,
+                    "reviewers": [{"type": "Team", "reviewer": {"id": 42, "name": SECRET_MARKER}}],
+                }
+            ],
+        },
+        "/environments/demo/deployment-branch-policies": _demo_page(
+            "branch_policies", {"type": "branch", "name": "main"}
+        ),
+        "/environments/demo/variables": _demo_page(
+            "variables", *({"name": name, "value": SECRET_MARKER} for name in variables)
+        ),
+        "/environments/demo/secrets": _demo_page("secrets", *({"name": name} for name in secrets)),
+        "/actions/runners": _demo_page(
+            "runners",
+            {
+                "name": SECRET_MARKER,
+                "os": "linux",
+                "status": "online",
+                "labels": [{"name": name} for name in ("self-hosted", "Linux", "X64", "qts-demo")],
+            },
+        ),
+    }
+
+    def fake_run(command, *, capture_output, timeout, check):
+        assert command[:4] == ["gh", "api", "--method", "GET"]
+        assert capture_output and timeout > 0 and not check
+        assert command[4].startswith("repos/owner/repo")
+        endpoint = command[4].removeprefix("repos/owner/repo").removesuffix("?per_page=100")
+        if endpoint.endswith(("/variables", "/secrets")):
+            assert command[5] == "--jq" and "{name}" in command[6] and "value" not in command[6]
+        response = responses[endpoint]
+        if isinstance(response, Exception):
+            raise response
+        if isinstance(response, int):
+            return subprocess.CompletedProcess(
+                command,
+                1,
+                SECRET_MARKER.encode(),
+                f"gh: {SECRET_MARKER} (HTTP {response})".encode(),
+            )
+        payload = response if isinstance(response, bytes) else json.dumps(response).encode()
+        return subprocess.CompletedProcess(command, 0, payload, b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    def run(*errors, repository="owner/repo"):
+        output = tmp_path / "report.json"
+        exit_code = tool.main(["--repository", repository, "--json-out", str(output)])
+        captured = capsys.readouterr()
+        content = output.read_text(encoding="utf-8")
+        assert not captured.err
+        assert SECRET_MARKER not in content + captured.out
+        report = json.loads(content)
+        assert json.loads(captured.out) == report
+        assert report["errors"] == list(errors)
+        assert report["ok"] is (not errors)
+        assert exit_code == int(bool(errors))
+        return report
+
+    return responses, run
+
+
+def test_demo_infrastructure_private_pass_does_not_authorize_public_runner(demo_infrastructure):
+    responses, run = demo_infrastructure
+    assert run()["missing"] == {"variables": [], "secrets": []}
+    responses[""].update(private=False, visibility="public")
+    responses["/actions/runners"]["runners"][0]["labels"].append({"name": "isolated"})
+    run("PUBLIC_RUNNER_ISOLATION_MANUAL_CONFIRMATION_REQUIRED")
+
+
+def test_personal_pull_requires_exact_owner_and_no_attached_demo_runner(demo_infrastructure):
+    from scripts import check_demo_infrastructure as tool
+
+    responses, _ = demo_infrastructure
+    owner = {"login": "owner", "type": "User", "id": 123}
+    responses[""].update(private=False, visibility="public", owner=owner, default_branch="main")
+    rule = responses["/environments/demo"]["protection_rules"][0]
+    rule.update(prevent_self_review=False, reviewers=[{"type": "User", "reviewer": dict(owner)}])
+    report = tool.evaluate("owner/repo", personal_pull=True)
+    assert report["errors"] == ["PUBLIC_DEMO_RUNNER_FORBIDDEN"]
+    responses["/actions/runners"] = _demo_page("runners")
+    report = tool.evaluate("owner/repo", personal_pull=True)
+    assert (
+        report["ok"] and not report["deployment_approved"] and not report["host_evidence_evaluated"]
+    )
+    for change in ({"id": 124}, {"login": "different"}):
+        rule["reviewers"][0]["reviewer"] = owner | change
+        assert not tool.evaluate("owner/repo", personal_pull=True)["ok"]
+    rule["reviewers"] = []
+    assert not tool.evaluate("owner/repo", personal_pull=True)["ok"]
+
+
+def test_demo_infrastructure_rejects_untrusted_repository(demo_infrastructure):
+    responses, run = demo_infrastructure
+    run("REPOSITORY_INVALID", repository=f"owner/repo?token={SECRET_MARKER}")
+    del responses[""]["visibility"]
+    run("REPOSITORY_VISIBILITY_UNVERIFIED")
+    responses[""] = {"full_name": "another/repo", "visibility": "private", "private": True}
+    run("REPOSITORY_UNVERIFIED")
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "response", "reason"),
+    [
+        ("/environments/demo", 404, "ENVIRONMENT_HTTP_404"),
+        ("/environments/demo/secrets", 403, "ENVIRONMENT_SECRETS_HTTP_403"),
+        (
+            "/environments/demo/variables",
+            {"variables": []},
+            "ENVIRONMENT_VARIABLES_INVALID_RESPONSE",
+        ),
+        ("", FileNotFoundError(SECRET_MARKER), "REPOSITORY_GH_UNAVAILABLE"),
+        ("/actions/runners", 500, "RUNNERS_GH_API_FAILED"),
+        ("/actions/runners", SECRET_MARKER.encode(), "RUNNERS_INVALID_JSON"),
+        ("/actions/runners", {"total_count": 1, "runners": []}, "RUNNERS_INCOMPLETE_LIST"),
+    ],
+)
+def test_demo_infrastructure_unverified_api(demo_infrastructure, endpoint, response, reason):
+    responses, run = demo_infrastructure
+    responses[endpoint] = response
+    run(reason)
+
+
+def test_demo_infrastructure_requires_environment_keys_only(demo_infrastructure):
+    responses, run = demo_infrastructure
+    expected = {"variables": ["QTS_DEMO_ACCOUNT_ID"], "secrets": ["DEMO_POSTGRES_PASSWORD"]}
+    for collection, missing in expected.items():
+        for item in responses[f"/environments/demo/{collection}"][collection]:
+            if item["name"] in missing:
+                item["name"] = SECRET_MARKER
+    report = run("ENVIRONMENT_VARIABLES_MISSING", "ENVIRONMENT_SECRETS_MISSING")
+    assert report["missing"] == expected
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"name": "production"}, "DEMO_ENVIRONMENT_UNVERIFIED"),
+        (
+            {"deployment_branch_policy": {"protected_branches": True}},
+            "CUSTOM_BRANCH_POLICIES_REQUIRED",
+        ),
+        ({"protection_rules": []}, "REQUIRED_REVIEWERS_UNVERIFIED"),
+        ({"protection_rules": None}, "PROTECTION_RULES_INVALID"),
+    ],
+)
+def test_demo_infrastructure_rejects_weak_environment(demo_infrastructure, change, reason):
+    responses, run = demo_infrastructure
+    responses["/environments/demo"].update(change)
+    run(reason)
+
+
+def test_demo_infrastructure_self_review_and_empty_reviewer_are_not_approval(demo_infrastructure):
+    responses, run = demo_infrastructure
+    rule = responses["/environments/demo"]["protection_rules"][0]
+    rule.update(reviewers=[], prevent_self_review="true")
+    run("REQUIRED_REVIEWERS_UNVERIFIED", "PREVENT_SELF_REVIEW_REQUIRED")
+    rule.update(reviewers=[{"type": "User", "reviewer": {}}])
+    del rule["prevent_self_review"]
+    run("REQUIRED_REVIEWERS_UNVERIFIED", "PREVENT_SELF_REVIEW_REQUIRED")
+
+
+@pytest.mark.parametrize(
+    "policies",
+    [
+        [],
+        [{"name": "main"}],
+        [{"name": "main", "type": "tag"}],
+        [{"name": "main*", "type": "branch"}],
+        [{"name": "main", "type": "branch"}, {"name": "main", "type": "tag"}],
+    ],
+)
+def test_demo_infrastructure_only_exact_main_branch(demo_infrastructure, policies):
+    responses, run = demo_infrastructure
+    responses["/environments/demo/deployment-branch-policies"] = _demo_page(
+        "branch_policies", *policies
+    )
+    run("MAIN_BRANCH_ONLY_REQUIRED")
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"status": "offline"}, "RUNNERS_NO_ONLINE_DEMO_RUNNER"),
+        ({"status": None}, "RUNNERS_STATUS_UNKNOWN"),
+        ({"os": "windows"}, "RUNNERS_PLATFORM_UNVERIFIED"),
+        ({"labels": [{"name": "qts-demo"}]}, "RUNNERS_NO_ONLINE_DEMO_RUNNER"),
+        ({"labels": None}, "RUNNERS_INVALID_NAMES"),
+    ],
+)
+def test_demo_infrastructure_runner_must_qualify(demo_infrastructure, change, reason):
+    responses, run = demo_infrastructure
+    responses["/actions/runners"]["runners"][0].update(change)
+    run(reason)
+
+
+def test_demo_infrastructure_incompatible_runner_can_also_pick_up_job(demo_infrastructure):
+    responses, run = demo_infrastructure
+    runner = responses["/actions/runners"]["runners"][0]
+    arm_labels = [{"name": name} for name in ("self-hosted", "linux", "arm64", "qts-demo")]
+    responses["/actions/runners"] = _demo_page("runners", runner, runner | {"labels": arm_labels})
+    run("RUNNERS_PLATFORM_UNVERIFIED")

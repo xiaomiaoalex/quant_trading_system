@@ -7,7 +7,8 @@ are never started, stopped or mounted by this script.
 Two modes are supported:
 
 * ``--image ghcr.io/<owner>/<image>@sha256:<digest>`` starts the exact built
-  artifact without rebuilding (the release path);
+  artifact without rebuilding. Add ``--ui-image`` and ``--commit`` to verify
+  both release containers and the console's same-origin Control gateway;
 * without ``--image`` the local development image is built (``qts-runtime:local``).
 
 The drill passes only when every started container is ``healthy``, the
@@ -29,7 +30,7 @@ import sys
 import tempfile
 import time
 import uuid
-from http.client import RemoteDisconnected
+from http.client import HTTPConnection, RemoteDisconnected
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -45,6 +46,10 @@ FORBIDDEN_IN_CONTROL = {
 EXISTING_CONTAINER = "qts-postgres"
 EXISTING_VOLUME = "quant_trading_system_qts_pgdata"
 DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
+RELEASE_REF_RE = re.compile(
+    r"(ghcr\.io/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*)@(sha256:[0-9a-f]{64})"
+)
+WEB_OVERLAY = "deploy/compose.smoke.yml"
 STARTED_SERVICES = ("postgres", "alert-sink", "control", "research", "history")
 
 
@@ -73,6 +78,28 @@ def compose_argv(compose_files: list[str], project: str, *args: str) -> list[str
         argv.extend(["-f", str(path)])
     argv.extend(["-p", project, *args])
     return argv
+
+
+def _release_env(image: str, ui_image: str | None, commit: str | None) -> dict[str, str]:
+    if commit is not None and not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise argparse.ArgumentTypeError("--commit must be a full 40-character lowercase hex SHA")
+    if ui_image is None:
+        return {}
+    if not commit:
+        raise argparse.ArgumentTypeError("--ui-image requires --commit")
+    runtime = RELEASE_REF_RE.fullmatch(image or "")
+    ui = RELEASE_REF_RE.fullmatch(ui_image)
+    if not runtime or not ui or ui[1] != runtime[1] + "-ui" or ui[2] == runtime[2]:
+        raise argparse.ArgumentTypeError(
+            "--image and --ui-image must pin distinct GHCR digests for the repo and repo-ui"
+        )
+    return {
+        "COMPOSE_DISABLE_ENV_FILE": "1",
+        "QTS_PREVIEW_ID": commit,
+        "QTS_PREVIEW_COMMIT": commit,
+        "QTS_PREVIEW_RUNTIME_IMAGE_ID": runtime[2],
+        "QTS_PREVIEW_UI_IMAGE": ui_image,
+    }
 
 
 def _docker_env(
@@ -150,6 +177,104 @@ def _http(url: str, timeout: float = 3.0, attempts: int = 8) -> tuple[int, dict[
             if attempt < attempts:
                 time.sleep(1)
     return 0, {"error": last_error or "HTTP_UNAVAILABLE"}
+
+
+def _web_request(port: int, path: str, origin: str = "") -> tuple[int, dict[str, Any]]:
+    """Stay on the published loopback port; never follow redirects or use a proxy."""
+    connection = HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        if origin:
+            connection.request(
+                "POST",
+                path,
+                body=b"{}",
+                headers={"Origin": origin, "Content-Type": "application/json"},
+            )
+        else:
+            connection.request("GET", path)
+        response = connection.getresponse()
+        media_type = response.headers.get_content_type()
+        body = response.read(65536)
+        if path == "/":
+            return response.status, {
+                "spa": media_type == "text/html"
+                and b'<div id="root"></div>' in body
+                and bool(re.search(rb'<script\b[^>]*\bsrc="/assets/[^"]+\.js"', body))
+            }
+        payload = json.loads(body) if media_type == "application/json" else {}
+        return response.status, payload if isinstance(payload, dict) else {}
+    finally:
+        connection.close()
+
+
+def _web_checks(port: int, env: dict[str, str], trading: dict[str, Any]) -> dict[str, bool]:
+    """Use an invalid, empty login body so validation stops before any identity operation."""
+    root_status, root = _web_request(port, "/")
+    live_status, live = _web_request(port, "/health/live")
+    trading_status, proxied = _web_request(port, "/health/trading")
+    release = proxied.get("release")
+    same_status, same = _web_request(port, "/v1/auth/login", env["QTS_ORIGIN"])
+    other_status, other = _web_request(port, "/v1/auth/login", f"http://localhost:{port}")
+    return {
+        "spa": root_status == 200 and root.get("spa") is True,
+        "live": live_status == 200
+        and live.get("status") == "ok"
+        and isinstance(live.get("time"), str)
+        and bool(live["time"]),
+        "control_release": trading_status == 503
+        and "DR_EVIDENCE_MISSING" in (proxied.get("reasons") or [])
+        and isinstance(release, dict)
+        and release == trading.get("release")
+        and release.get("release_id") == env["QTS_PREVIEW_ID"]
+        and release.get("commit") == env["QTS_PREVIEW_COMMIT"]
+        and release.get("image_digest") == env["QTS_PREVIEW_RUNTIME_IMAGE_ID"],
+        "same_origin": same_status == 422 and isinstance(same.get("detail"), list),
+        "foreign_origin": other_status == 403 and other.get("detail") == "Origin not allowed",
+    }
+
+
+def _image_binding(
+    env: dict[str, str], names: dict[str, str], services: tuple[str, ...], reference: str
+) -> dict[str, Any]:
+    """Resolve the pinned manifest to a local image ID, then compare running containers."""
+    image_format = '{{.Id}}\t{{index .Config.Labels "org.opencontainers.image.revision"}}'
+    image = _run(
+        ["docker", "image", "inspect", "--format", image_format, reference], env=env, timeout=60
+    )
+    image_id, _, revision = image.stdout.rstrip("\r\n").partition("\t")
+    observed = {}
+    for service in services:
+        if service not in names:
+            continue
+        container = _run(
+            [
+                "docker",
+                "container",
+                "inspect",
+                "--format",
+                "{{.Config.Image}}\t{{.Image}}\t{{.State.Running}}",
+                names[service],
+            ],
+            env=env,
+            timeout=60,
+        )
+        fields = container.stdout.rstrip("\r\n").split("\t")
+        if container.returncode == 0 and len(fields) == 3:
+            observed[service] = {
+                "image": fields[0],
+                "image_id": fields[1],
+                "running": fields[2] == "true",
+            }
+    expected = {"image": reference, "image_id": image_id, "running": True}
+    return {
+        "resolved_id": image_id,
+        "revision": revision,
+        "containers": observed,
+        "ok": image.returncode == 0
+        and bool(re.fullmatch(r"sha256:[0-9a-f]{64}", image_id))
+        and revision == env["QTS_PREVIEW_COMMIT"]
+        and all(observed.get(service) == expected for service in services),
+    }
 
 
 def _container_names(env: dict[str, str], project: str) -> dict[str, str]:
@@ -279,6 +404,12 @@ def evaluate_evidence(evidence: dict[str, Any]) -> list[str]:
 
     health = evidence.get("health") or {}
     expected = set(evidence.get("started_containers_expected") or [])
+    if "ui_image" in evidence:
+        expected.add("web")
+        if evidence.get("ui_image_digest_ok") is not True:
+            reasons.append("UI_IMAGE_DIGEST_INVALID")
+        if evidence.get("web_ok") is not True:
+            reasons.append("WEB_SMOKE_FAILED")
     for service in sorted(expected):
         status = health.get(service)
         if status is None:
@@ -318,8 +449,13 @@ def evaluate_evidence(evidence: dict[str, Any]) -> list[str]:
 
 
 def run(args) -> dict[str, Any]:
+    ui_image = getattr(args, "ui_image", None)
+    commit = getattr(args, "commit", None)
+    release_env = _release_env(args.image, ui_image, commit)
     project = args.project or ("qts_p5_" + uuid.uuid4().hex[:10])
     compose_files = list(args.compose_file or ["compose.yml"])
+    if ui_image and WEB_OVERLAY not in compose_files:
+        compose_files.append(WEB_OVERLAY)
     evidence_dir = args.evidence_dir.resolve()
     evidence_dir.mkdir(parents=True, exist_ok=True)
     secrets_dir = Path(tempfile.mkdtemp(prefix="qts-p5-secrets-"))
@@ -327,18 +463,29 @@ def run(args) -> dict[str, Any]:
     # usable exchange identity.
     (secrets_dir / "binance_api_key").write_text("", encoding="utf-8")
     (secrets_dir / "binance_secret_key").write_text("", encoding="utf-8")
-    pg_port, control_port, alert_port = _free_ports(3)
-    ports = {"pg": pg_port, "control": control_port, "alert": alert_port}
+    port_names = ["pg", "control", "alert"] + (["web"] if ui_image else [])
+    ports = dict(zip(port_names, _free_ports(len(port_names)), strict=True))
     image = args.image or "qts-runtime:local"
-    env = _docker_env(dict(os.environ), project, ports, secrets_dir, evidence_dir, image)
-    image_digest_ok = True
-    if args.require_digest:
+    base = {
+        key: os.environ[key]
+        for key in os.environ
+        if not ui_image or not key.startswith(("QTS_", "BINANCE_", "COMPOSE_"))
+    }
+    if ui_image:
+        base.update(
+            release_env,
+            QTS_PREVIEW_HTTP_PORT=str(ports["web"]),
+            QTS_ORIGIN=f"http://127.0.0.1:{ports['web']}",
+        )
+    env = _docker_env(base, project, ports, secrets_dir, evidence_dir, image)
+    image_digest_ok = not ui_image
+    if args.require_digest and not ui_image:
         image_digest_ok = bool(args.image and DIGEST_RE.search(args.image))
     evidence: dict[str, Any] = {
         "project": project,
         "compose_files": compose_files,
         "image": image,
-        "require_digest": bool(args.require_digest),
+        "require_digest": bool(args.require_digest or ui_image),
         "image_digest_ok": image_digest_ok,
         "ports": ports,
         "started_at_ms": int(time.time() * 1000),
@@ -346,6 +493,9 @@ def run(args) -> dict[str, Any]:
         "commands": [],
         "passed": False,
     }
+    services = STARTED_SERVICES + (("web",) if ui_image else ())
+    if ui_image:
+        evidence.update(ui_image=ui_image, commit=commit, ui_image_digest_ok=False, web_ok=False)
     try:
         version = _run(["docker", "compose", "version"], env=env, timeout=60)
         evidence["docker_compose_version"] = version.stdout.strip()
@@ -370,7 +520,7 @@ def run(args) -> dict[str, Any]:
                 evidence["stderr"] = build.stderr[-4000:]
                 return evidence
 
-        up_argv = compose_argv(compose_files, project, "up", "-d", "--no-build", *STARTED_SERVICES)
+        up_argv = compose_argv(compose_files, project, "up", "-d", "--no-build", *services)
         up = _run(up_argv, env=env, timeout=300)
         evidence["commands"].append({"argv": up_argv, "exit_code": up.returncode})
         if up.returncode != 0:
@@ -380,11 +530,19 @@ def run(args) -> dict[str, Any]:
 
         names = _container_names(env, project)
         evidence["containers"] = names
-        evidence["started_containers_expected"] = sorted(names)
+        evidence["started_containers_expected"] = sorted(set(services).union(names))
         evidence["health"] = {
             service: _wait_health(env, name, timeout=args.startup_timeout)
             for service, name in sorted(names.items())
         }
+        if ui_image:
+            runtime_binding = _image_binding(env, names, ("control", "research", "history"), image)
+            ui_binding = _image_binding(env, names, ("web",), ui_image)
+            evidence["image_bindings"] = {"runtime": runtime_binding, "ui": ui_binding}
+            evidence["image_digest_ok"] = runtime_binding["ok"]
+            evidence["ui_image_digest_ok"] = ui_binding["ok"]
+            if not runtime_binding["ok"] or not ui_binding["ok"]:
+                return evidence
 
         control_port = ports["control"]
         live_status, live = _http(f"http://127.0.0.1:{control_port}/health/live")
@@ -401,6 +559,10 @@ def run(args) -> dict[str, Any]:
             and trading_status == 503
             and "DR_EVIDENCE_MISSING" in (trading.get("reasons") or [])
         )
+        if ui_image:
+            checks = _web_checks(ports["web"], env, trading)
+            evidence["web_checks"] = checks
+            evidence["web_ok"] = all(checks.values())
 
         control_keys = _env_keys(env, names.get("control", ""))
         evidence["control_env_keys"] = control_keys
@@ -526,6 +688,11 @@ def main() -> None:
         help="Prebuilt image reference; when set the drill never builds",
     )
     parser.add_argument(
+        "--ui-image",
+        help="Pinned GHCR repo-ui digest to smoke alongside --image (requires --commit)",
+    )
+    parser.add_argument("--commit", help="Full 40-hex release commit for the console gateway")
+    parser.add_argument(
         "--require-digest",
         action="store_true",
         help="Fail unless --image is pinned to an immutable sha256 digest",
@@ -544,7 +711,10 @@ def main() -> None:
     parser.add_argument("--build-timeout", type=float, default=1800)
     parser.add_argument("--startup-timeout", type=float, default=180)
     args = parser.parse_args()
-    evidence = run(args)
+    try:
+        evidence = run(args)
+    except argparse.ArgumentTypeError as exc:
+        parser.error(str(exc))
     print(
         json.dumps(
             {

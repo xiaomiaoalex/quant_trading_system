@@ -1,16 +1,10 @@
-# Immutable branch-preview UI image: Node build -> nginx static runtime.
-#
-# The image is built once on a host that has Docker and network access and is
-# then transferred to the preview host.  The preview host never builds and
-# never pulls.
+# Immutable console image for branch previews and Demo releases.
 #
 #   docker build -f Frontend/Dockerfile.preview -t qts-preview-ui:<tag> Frontend
 #
 # The build context is Frontend/; Frontend/.dockerignore keeps node_modules,
-# local build output and test files out of the context.  Base images are pinned
-# by manifest digest: nginx@sha256:583b7f2f... was the verified current
-# manifest on 2026-11-12 and node@sha256:fb4cd12c... the matching Node 20
-# builder.  Never fall back to a floating tag.
+# local build output and test files out of the context. Both base images
+# are pinned by manifest digest. Never fall back to a floating tag.
 #
 # This file is separate from the repository-root runtime Dockerfile on purpose:
 # the runtime image carries the trading services, the preview UI image carries
@@ -24,7 +18,10 @@ RUN npm ci --no-audit --no-fund
 COPY . .
 RUN npm run build
 
-FROM nginx:stable-alpine@sha256:583b7f2fce1cdb8da5ad5c39ebd3c33b98b87d493190e548bdee1fa8c619c311
+FROM nginx:stable-alpine-slim@sha256:2192246648c6f5e77d39051cc572201eca0eb006a4bad0347eeab4768415b682
+
+RUN apk add --no-cache --upgrade 'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' \
+    'ssl_client>=1.37.0-r32' 'zlib>=1.4-r0'
 
 # The preview gateway serves the built single-page application and forwards the
 # same-origin API paths to the Control service.  It listens on the unprivileged

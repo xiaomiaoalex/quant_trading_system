@@ -31,6 +31,7 @@ x-demo-app: &demo-app
     com.qts.release.commit: ${QTS_RELEASE_COMMIT:?QTS_RELEASE_COMMIT is required}
     com.qts.environment: demo
   environment:
+    BINANCE_ENV: demo
     QTS_RELEASE_ID: ${QTS_RELEASE_ID:?QTS_RELEASE_ID is required}
     QTS_RELEASE_COMMIT: ${QTS_RELEASE_COMMIT:?QTS_RELEASE_COMMIT is required}
     # The runtime reports this identity on /health/trading; the observation
@@ -40,6 +41,8 @@ x-demo-app: &demo-app
 services:
   postgres:
     image: ${QTS_POSTGRES_IMAGE:?QTS_POSTGRES_IMAGE must be postgres:16@sha256:<64 hex>}
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=\"$$POSTGRES_PASSWORD\" psql -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -c 'SELECT 1' >/dev/null"]
     ports: !override
       - "127.0.0.1:${QTS_DEMO_PG_PORT:-65432}:5432"
 
@@ -47,6 +50,10 @@ services:
     <<: *demo-app
     build: !reset null
     environment:
+      BINANCE_ENV: demo
+      QTS_COMPOSE_PROJECT: ${QTS_COMPOSE_PROJECT:?QTS_COMPOSE_PROJECT is required}
+      QTS_ACCOUNT_ID: ${QTS_ACCOUNT_ID:-binance_spot_demo}
+      QTS_ORIGIN: ${QTS_ORIGIN:?QTS_ORIGIN must match the console}
       QTS_ALERT_WEBHOOK_URL: ${QTS_EXTERNAL_ALERT_WEBHOOK_URL:?QTS_EXTERNAL_ALERT_WEBHOOK_URL is required}
       QTS_ALERT_HEARTBEAT_URL: ${QTS_EXTERNAL_ALERT_HEARTBEAT_URL:?QTS_EXTERNAL_ALERT_HEARTBEAT_URL is required}
       QTS_RELEASE_ID: ${QTS_RELEASE_ID:?QTS_RELEASE_ID is required}
@@ -55,6 +62,33 @@ services:
     ports: !override
       - "127.0.0.1:${QTS_DEMO_CONTROL_PORT:-18090}:8090"
 
+  web:
+    image: ${QTS_DEMO_UI_IMAGE:?QTS_DEMO_UI_IMAGE must be the release console digest}
+    restart: unless-stopped
+    user: "101:101"
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    labels:
+      com.qts.release.id: ${QTS_RELEASE_ID:?QTS_RELEASE_ID is required}
+      com.qts.release.commit: ${QTS_RELEASE_COMMIT:?QTS_RELEASE_COMMIT is required}
+      com.qts.environment: demo
+    environment:
+      QTS_PREVIEW_ID: ${QTS_RELEASE_ID:?QTS_RELEASE_ID is required}
+      QTS_PREVIEW_COMMIT: ${QTS_RELEASE_COMMIT:?QTS_RELEASE_COMMIT is required}
+      QTS_PREVIEW_RUNTIME_IMAGE_ID: ${QTS_RUNTIME_DIGEST:?QTS_RUNTIME_DIGEST is required}
+    ports:
+      - "127.0.0.1:${QTS_DEMO_WEB_PORT:-18091}:8080"
+    depends_on:
+      control:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/index.html"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
   execution:
     <<: *demo-app
     build: !reset null
@@ -62,6 +96,8 @@ services:
       # Hard-coded Demo: the environment file cannot turn this into testnet or
       # production, and preflight rejects any non-demo rendering.
       BINANCE_ENV: demo
+      QTS_DEPLOYMENT_ROLE: DEMO
+      QTS_ACCOUNT_ID: ${QTS_ACCOUNT_ID:-binance_spot_demo}
       QTS_ALERT_WEBHOOK_URL: ${QTS_EXTERNAL_ALERT_WEBHOOK_URL:?QTS_EXTERNAL_ALERT_WEBHOOK_URL is required}
       QTS_ALERT_HEARTBEAT_URL: ${QTS_EXTERNAL_ALERT_HEARTBEAT_URL:?QTS_EXTERNAL_ALERT_HEARTBEAT_URL is required}
       QTS_RELEASE_ID: ${QTS_RELEASE_ID:?QTS_RELEASE_ID is required}
@@ -81,6 +117,13 @@ services:
     build: !reset null
 
   alert-sink:
-    image: ${QTS_ALERT_IMAGE:?QTS_ALERT_IMAGE must be python:3.12-slim@sha256:<64 hex>}
+    image: ${QTS_RELEASE_IMAGE:?QTS_RELEASE_IMAGE must be the release runtime digest}
+    labels:
+      com.qts.release.id: ${QTS_RELEASE_ID:?QTS_RELEASE_ID is required}
+      com.qts.release.commit: ${QTS_RELEASE_COMMIT:?QTS_RELEASE_COMMIT is required}
+      com.qts.environment: demo
+    command: ["python", "/app/scripts/alert_receiver.py", "--journal", "/var/lib/qts/alerts/alerts.jsonl"]
+    volumes: !override
+      - alert_journal:/var/lib/qts/alerts
     ports: !override
-      - "127.0.0.1:${QTS_DEMO_ALERT_PORT:-18085}:8085"
+      - "127.0.0.1:${QTS_DEMO_ALERT_PORT:-18095}:8085"

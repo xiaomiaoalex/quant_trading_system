@@ -16,12 +16,17 @@ strict observation window.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any
 
 LABEL_RELEASE_ID = "com.qts.release.id"
 LABEL_RELEASE_COMMIT = "com.qts.release.commit"
 LABEL_ENVIRONMENT = "com.qts.environment"
+APP_SERVICES = ("control", "execution", "research", "history", "backup")
+EXPECTED_SERVICES = ("postgres", "alert-sink", *APP_SERVICES)
+DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+WEB_MODULE_RE = re.compile(r"/assets/[A-Za-z0-9_-]+\.js")
 
 # The release-bearing containers a Demo observation window is about.
 RUNTIME_SERVICES = ("control", "execution")
@@ -49,6 +54,97 @@ def normalise_digest(value: object) -> str:
     return text.rsplit("@", 1)[-1] if "@" in text else text
 
 
+def pinned_digest(image: str) -> str:
+    repository, _, digest = image.partition("@")
+    return digest if repository and DIGEST_RE.fullmatch(digest) else ""
+
+
+def valid_ui_digest(value: object, runtime_digest: str) -> bool:
+    return isinstance(value, str) and bool(DIGEST_RE.fullmatch(value)) and value != runtime_digest
+
+
+def _mapping(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _trading_errors(
+    trading: dict[str, Any], expected: dict[str, str], allow_blocked: bool, prefix: str
+) -> list[str]:
+    body = _mapping(trading.get("body"))
+    reasons = body.get("reasons", [])
+    ready = trading.get("status") == 200 and body.get("ready") is True and reasons == []
+    blocked = (
+        allow_blocked
+        and trading.get("status") == 503
+        and body.get("ready") is False
+        and reasons == ["NEW_RISK_BLOCKED"]
+    )
+    errors = [] if ready or blocked else [f"{prefix}HEALTH_TRADING_NOT_READY"]
+    release = _mapping(body.get("release"))
+    for field, target in expected.items():
+        value = release.get(field)
+        if field == "commit" and isinstance(value, str):
+            value = value.lower()
+        if not target.strip() or value != target:
+            errors.append(f"{prefix}RUNTIME_IDENTITY_MISMATCH:{field}")
+    return errors
+
+
+def validate_console_page(web: dict[str, Any] | None) -> list[str]:
+    """Check the built SPA and same-origin liveness independently of trading."""
+    if not isinstance(web, dict) or not web:
+        return ["WEB_HEALTH_MISSING"]
+    errors: list[str] = []
+    root = _mapping(web.get("root"))
+    if not (
+        root.get("status") == 200
+        and root.get("content_type") == "text/html"
+        and root.get("console_title") is True
+        and root.get("root_element") is True
+        and WEB_MODULE_RE.fullmatch(str(root.get("module_src") or ""))
+    ):
+        errors.append("WEB_SPA_INVALID")
+    live = _mapping(web.get("live"))
+    if not (
+        live.get("status") == 200
+        and live.get("content_type") == "application/json"
+        and _mapping(live.get("body")).get("status") == "ok"
+    ):
+        errors.append("WEB_HEALTH_LIVE_INVALID")
+    return errors
+
+
+def validate_web_health(
+    web: dict[str, Any] | None,
+    *,
+    expected_release_id: str,
+    expected_commit: str,
+    expected_digest: str,
+    allow_blocked: bool = False,
+    control_health: dict[str, Any] | None = None,
+) -> list[str]:
+    """Check the built SPA and the runtime served through its own origin."""
+    errors = validate_console_page(web)
+    if not isinstance(web, dict) or not web:
+        return errors
+    trading = _mapping(web.get("trading"))
+    if trading.get("content_type") != "application/json":
+        errors.append("WEB_HEALTH_TRADING_INVALID")
+    expected = {
+        "release_id": expected_release_id,
+        "commit": expected_commit.lower(),
+        "image_digest": expected_digest,
+        "environment": "demo",
+    }
+    errors.extend(_trading_errors(trading, expected, allow_blocked, "WEB_"))
+    if control_health is not None:
+        direct = _mapping(control_health.get("trading"))
+        errors.extend(_trading_errors(direct, expected, allow_blocked, "CONTROL_"))
+        if direct.get("status") != trading.get("status"):
+            errors.append("WEB_CONTROL_STATUS_MISMATCH")
+    return errors
+
+
 def parse_timestamp_ms(value: object) -> int | None:
     """Parse an ISO-8601 timestamp with an explicit offset into epoch ms."""
     text = str(value or "").strip()
@@ -71,6 +167,7 @@ def validate_binding(
     expected_release_id: str = "",
     expected_commit: str = "",
     expected_digest: str = "",
+    expected_ui_digest: str | None = None,
     expected_environment: str = "demo",
 ) -> list[str]:
     """Validate the actual facts carried by a release binding."""
@@ -89,10 +186,20 @@ def validate_binding(
             blockers.append(f"RELEASE_RUNTIME_ERROR_PRESENT:{code}")
 
     checks = payload.get("checks")
+    containers = _mapping(payload.get("containers"))
+    with_web = (
+        expected_ui_digest is not None
+        or payload.get("schema_version", 1) != 1
+        or "ui_image_digest" in payload
+        or "web" in payload
+        or "web" in containers
+        or "web_ready" in _mapping(checks)
+    )
     if not isinstance(checks, dict):
         blockers.append("RELEASE_RUNTIME_CHECKS_MISSING")
     else:
-        for key in REQUIRED_CHECKS:
+        required = (*REQUIRED_CHECKS, "web_ready") if with_web else REQUIRED_CHECKS
+        for key in required:
             if checks.get(key) is not True:
                 blockers.append(f"RELEASE_RUNTIME_CHECK_FAILED:{key}")
 
@@ -105,11 +212,41 @@ def validate_binding(
     digest = normalise_digest(payload.get("image_digest"))
     environment = str(payload.get("environment") or "").strip().lower()
 
-    containers = payload.get("containers")
-    if not isinstance(containers, dict) or not set(RUNTIME_SERVICES) <= set(containers):
+    services: tuple[str, ...] = RUNTIME_SERVICES
+    ui_digest = payload.get("ui_image_digest")
+    if with_web:
+        services = (*EXPECTED_SERVICES, "web")
+        if payload.get("schema_version") != 2:
+            blockers.append("RELEASE_RUNTIME_WEB_SCHEMA_INVALID")
+        if not valid_ui_digest(ui_digest, digest) or (
+            expected_ui_digest is not None and ui_digest != expected_ui_digest
+        ):
+            blockers.append("RELEASE_RUNTIME_UI_DIGEST_MISMATCH")
+        expected_release_id = expected_release_id or release_id
+        expected_commit = expected_commit.strip().lower() or commit
+        expected_digest = normalise_digest(expected_digest) or digest
+        if (
+            release_id != expected_release_id
+            or commit != expected_commit
+            or digest != expected_digest
+            or not DIGEST_RE.fullmatch(digest)
+            or environment != "demo"
+            or expected_environment != "demo"
+        ):
+            blockers.append("RELEASE_RUNTIME_WEB_RELEASE_MISMATCH")
+        for error in validate_web_health(
+            payload.get("web"),
+            expected_release_id=expected_release_id,
+            expected_commit=expected_commit,
+            expected_digest=expected_digest,
+            control_health=_mapping(payload.get("health")),
+        ):
+            blockers.append(f"RELEASE_RUNTIME_{error}")
+
+    if not set(services) <= set(containers):
         blockers.append("RELEASE_RUNTIME_CONTAINERS_MISSING")
     else:
-        for service in RUNTIME_SERVICES:
+        for service in services:
             item = containers.get(service)
             if not isinstance(item, dict):
                 blockers.append(f"RELEASE_RUNTIME_CONTAINER_MISSING:{service}")
@@ -122,9 +259,12 @@ def validate_binding(
                 blockers.append(
                     f"RELEASE_RUNTIME_CONTAINER_UNHEALTHY:{service}:{item.get('health')}"
                 )
-            if expected_digest and normalise_digest(item.get("image")) != normalise_digest(
-                expected_digest
-            ):
+            if service not in APP_SERVICES and service not in {"web", "alert-sink"}:
+                continue
+            target = ui_digest if service == "web" else normalise_digest(expected_digest)
+            image = str(item.get("image") or "")
+            actual = pinned_digest(image) if with_web else normalise_digest(image)
+            if target and actual != target:
                 blockers.append(f"RELEASE_RUNTIME_CONTAINER_IMAGE_MISMATCH:{service}")
             raw_labels = item.get("labels")
             labels: dict[str, Any] = raw_labels if isinstance(raw_labels, dict) else {}
@@ -143,12 +283,12 @@ def validate_binding(
     if not isinstance(health, dict) or not health:
         blockers.append("RELEASE_RUNTIME_HEALTH_MISSING")
     else:
-        if (health.get("live") or {}).get("status") != 200:
+        if _mapping(health.get("live")).get("status") != 200:
             blockers.append("RELEASE_RUNTIME_HEALTH_NOT_READY:live")
-        if (health.get("ready") or {}).get("status") != 200:
+        if _mapping(health.get("ready")).get("status") != 200:
             blockers.append("RELEASE_RUNTIME_HEALTH_NOT_READY:ready")
-        trading = health.get("trading") or {}
-        if trading.get("status") != 200 or not (trading.get("body") or {}).get("ready"):
+        trading = _mapping(health.get("trading"))
+        if trading.get("status") != 200 or _mapping(trading.get("body")).get("ready") is not True:
             blockers.append("RELEASE_RUNTIME_HEALTH_NOT_READY:trading")
 
     runtime = payload.get("runtime")

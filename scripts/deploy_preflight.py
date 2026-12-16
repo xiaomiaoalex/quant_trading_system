@@ -21,6 +21,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -40,6 +41,7 @@ class Issue:
 
 @dataclass
 class PreflightReport:
+    deploy_mode: str = "upgrade"
     environment: str = ""
     release_id: str = ""
     release_commit: str = ""
@@ -53,9 +55,15 @@ class PreflightReport:
     def ok(self) -> bool:
         return not self.errors
 
+    def require(self, key: str, code: str, passed: bool) -> None:
+        self.checked_keys.append(key)
+        if not passed:
+            self.errors.append(Issue(code, key))
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "ok": self.ok,
+            "deploy_mode": self.deploy_mode,
             "environment": self.environment,
             "release_id": self.release_id,
             "release_commit": self.release_commit,
@@ -94,6 +102,120 @@ def _read_json(path: str) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def _check_demo_settings(
+    environ: Mapping[str, str], manifest: dict[str, Any], report: PreflightReport
+) -> None:
+    require = report.require
+    mode = report.deploy_mode
+    require("QTS_DEPLOY_MODE", "DEPLOY_MODE_INVALID", mode in {"bootstrap", "activate", "upgrade"})
+    require(
+        "QTS_RELEASE_MANIFEST", "DUAL_IMAGE_RELEASE_REQUIRED", manifest.get("schema_version") == 2
+    )
+    fixed = {
+        "QTS_ACCOUNT_ID": "binance_spot_demo",
+        "QTS_DEMO_CONTROL_PORT": "18090",
+        "QTS_DEMO_WEB_PORT": "18091",
+        "QTS_ORIGIN": "http://127.0.0.1:18091",
+        "QTS_DR_EVIDENCE_DIR": "/srv/qts-demo/dr-evidence",
+        "QTS_DR_EVIDENCE_PATH": "/srv/qts-demo/dr-evidence/dr-evidence.json",
+    }
+    for key, expected in fixed.items():
+        require(key, "DEMO_SETTING_MISMATCH", environ.get(key) == expected)
+    for key, pattern in {
+        "QTS_COMPOSE_PROJECT": r"qts_demo(?:_[a-z0-9][a-z0-9_-]{0,40})?",
+        "QTS_USERNAME": r"[\w.-]+",
+        "QTS_PASSWORD_HASH": r"scrypt\$[0-9a-f]{32}\$[0-9a-f]{128}",
+        "QTS_POSTGRES_IMAGE": r"postgres:16@sha256:[0-9a-f]{64}",
+    }.items():
+        value = environ.get(key, "")
+        require(
+            key,
+            "DEMO_SETTING_INVALID",
+            bool(re.fullmatch(pattern, value)) and not _is_placeholder(value),
+        )
+    runtime = _text(environ, "QTS_RELEASE_IMAGE")
+    ui = _text(environ, "QTS_DEMO_UI_IMAGE")
+    ui_digest = str(manifest.get("ui_image_digest") or "")
+    require(
+        "QTS_RUNTIME_DIGEST",
+        "MANIFEST_RUNTIME_REFERENCE_MISMATCH",
+        runtime == manifest.get("image")
+        and "@" in runtime
+        and _text(environ, "QTS_RUNTIME_DIGEST") == _normalise_digest(runtime),
+    )
+    require(
+        "QTS_DEMO_UI_IMAGE",
+        "MANIFEST_UI_REFERENCE_MISMATCH",
+        bool(DIGEST_RE.fullmatch(ui_digest))
+        and ui_digest != _normalise_digest(runtime)
+        and ui == manifest.get("ui_image") == runtime.partition("@")[0] + "-ui@" + ui_digest,
+    )
+    smoke = manifest.get("startup_smoke_summary") or {}
+    require(
+        "QTS_DEMO_UI_IMAGE",
+        "MANIFEST_GATEWAY_UNVERIFIED",
+        smoke.get("ui_image") == ui
+        and smoke.get("ui_image_digest_ok") is True
+        and smoke.get("web_ok") is True,
+    )
+    if report.host_evidence_evaluated:
+        directory = Path(fixed["QTS_DR_EVIDENCE_DIR"])
+        require(
+            "QTS_DR_EVIDENCE_DIR",
+            "DR_BIND_DIRECTORY_INVALID",
+            directory.is_dir() and not directory.is_symlink(),
+        )
+    secret_paths = ("BINANCE_API_KEY_FILE_PATH", "BINANCE_SECRET_KEY_FILE_PATH")
+    if mode == "bootstrap":
+        for key in (
+            *secret_paths,
+            "QTS_STRATEGY_MODULE",
+            "QTS_STRATEGY_WARMUP_EVENTS",
+            "QTS_DEPLOYMENT_ID",
+            "QTS_S3_ACCESS_KEY",
+            "QTS_S3_SECRET_KEY",
+        ):
+            require(key, "BOOTSTRAP_EXECUTION_INPUT_FORBIDDEN", not _text(environ, key))
+        report.warnings.append(Issue("BOOTSTRAP_NOT_TRADING_READY", "QTS_DEPLOY_MODE"))
+        return
+    for key in ("QTS_DEPLOYMENT_ID", "QTS_S3_BUCKET", "QTS_S3_ACCESS_KEY", "QTS_S3_SECRET_KEY"):
+        value = _text(environ, key)
+        require(key, "EXECUTION_SETTING_MISSING", bool(value) and not _is_placeholder(value))
+    endpoint = _text(environ, "QTS_S3_ENDPOINT_URL")
+    require(
+        "QTS_S3_ENDPOINT_URL",
+        "BACKUP_ENDPOINT_INVALID",
+        endpoint.startswith("https://") and not _is_placeholder(endpoint),
+    )
+    require(
+        "QTS_S3_PREFIX",
+        "BACKUP_PREFIX_INVALID",
+        _text(environ, "QTS_S3_PREFIX").rstrip("/") == "quant-trading",
+    )
+    for key in secret_paths:
+        path = _text(environ, key)
+        valid = bool(re.fullmatch(r"/srv/qts-demo/secrets/[\w-][\w.-]*", path))
+        if valid and report.host_evidence_evaluated:
+            candidate = Path(path)
+            try:
+                metadata = candidate.lstat()
+                valid = (
+                    not candidate.is_symlink()
+                    and candidate.is_file()
+                    and metadata.st_size > 0
+                    and metadata.st_uid == 10001
+                    and metadata.st_mode & 0o777 in (0o400, 0o600)
+                )
+            except OSError:
+                valid = False
+        require(key, "DEMO_CREDENTIAL_FILE_INVALID", valid)
+    require(
+        secret_paths[0],
+        "DEMO_CREDENTIAL_PATH_COLLISION",
+        _text(environ, secret_paths[0]) != _text(environ, secret_paths[1]),
+    )
+
+
 def evaluate(
     environ: Mapping[str, str],
     *,
@@ -104,10 +226,12 @@ def evaluate(
     report = PreflightReport(host_evidence_evaluated=host_evidence)
     checked: list[str] = report.checked_keys
 
-    def require(key: str, code: str, passed: bool) -> None:
-        checked.append(key)
-        if not passed:
-            report.errors.append(Issue(code, key))
+    require = report.require
+    report.deploy_mode = environ.get("QTS_DEPLOY_MODE", "upgrade")
+    bootstrap = report.deploy_mode == "bootstrap"
+    protected = "QTS_DEPLOY_MODE" in environ or (release_manifest or {}).get("schema_version") == 2
+    if protected:
+        _check_demo_settings(environ, release_manifest or {}, report)
 
     report.environment = _text(environ, "BINANCE_ENV").lower()
     require("BINANCE_ENV", "BINANCE_ENV_NOT_DEMO", report.environment == "demo")
@@ -169,22 +293,31 @@ def evaluate(
         missing = sorted(symbol for symbol in symbols if symbol not in instruments)
         require("QTS_INSTRUMENTS", "INSTRUMENT_SYMBOL_MISMATCH", not missing)
     strategy_module = _text(environ, "QTS_STRATEGY_MODULE")
-    require(
-        "QTS_STRATEGY_MODULE",
-        "STRATEGY_MODULE_MISSING",
-        bool(strategy_module) and not _is_placeholder(strategy_module),
-    )
+    if not bootstrap:
+        require(
+            "QTS_STRATEGY_MODULE",
+            "STRATEGY_MODULE_MISSING",
+            bool(strategy_module) and not _is_placeholder(strategy_module),
+        )
     try:
         warmup = int(_text(environ, "QTS_STRATEGY_WARMUP_EVENTS") or "0")
     except ValueError:
         warmup = 0
-    require("QTS_STRATEGY_WARMUP_EVENTS", "STRATEGY_WARMUP_MISSING", warmup > 0)
+    if not bootstrap:
+        require("QTS_STRATEGY_WARMUP_EVENTS", "STRATEGY_WARMUP_MISSING", warmup > 0)
 
     def _external_alert_ok(url: str) -> bool:
         if not url.startswith("https://"):
             return False
-        host = url.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0].lower()
-        return host not in INTERNAL_ALERT_HOSTS
+        try:
+            parsed = urlsplit(url)
+            return (
+                bool(parsed.hostname)
+                and not parsed.username
+                and parsed.hostname not in INTERNAL_ALERT_HOSTS
+            )
+        except ValueError:
+            return False
 
     external_alert = _text(environ, "QTS_EXTERNAL_ALERT_WEBHOOK_URL")
     require(
@@ -206,15 +339,20 @@ def evaluate(
         rpo_seconds = 0
     require("QTS_BACKUP_RPO_SECONDS", "BACKUP_RPO_EXCEEDED", 0 < rpo_seconds <= 300)
     attested_by = _text(environ, "QTS_BACKUP_ATTESTED_BY")
-    require(
-        "QTS_BACKUP_OFF_HOST_ATTESTED",
-        "OFF_HOST_BACKUP_NOT_ATTESTED",
-        _text(environ, "QTS_BACKUP_OFF_HOST_ATTESTED") == "1"
-        and bool(attested_by)
-        and not _is_placeholder(attested_by),
-    )
+    if not bootstrap:
+        require(
+            "QTS_BACKUP_OFF_HOST_ATTESTED",
+            "OFF_HOST_BACKUP_NOT_ATTESTED",
+            _text(environ, "QTS_BACKUP_OFF_HOST_ATTESTED") == "1"
+            and bool(attested_by)
+            and not _is_placeholder(attested_by),
+        )
     dr_path = _text(environ, "QTS_DR_EVIDENCE_PATH")
-    if host_evidence:
+    if bootstrap:
+        report.warnings.append(Issue("DR_REQUIRED_BEFORE_ACTIVATION", "QTS_DR_EVIDENCE_PATH"))
+        if host_evidence and dr_path:
+            require("QTS_DR_EVIDENCE_PATH", "BOOTSTRAP_EXISTING_DR", not Path(dr_path).exists())
+    elif host_evidence:
         require("QTS_DR_EVIDENCE_PATH", "DR_EVIDENCE_PATH_MISSING", bool(dr_path))
         if dr_path:
             from trader.ops.dr_evidence import evaluate_dr_evidence_file
@@ -294,6 +432,9 @@ def evaluate(
             "scan": evidence.get("scan"),
             "startup_smoke": evidence.get("startup_smoke"),
         }
+        if protected:
+            for key in ("ui_sbom", "ui_scan"):
+                required_artifacts[key] = evidence.get(key)
         for key, value in sorted(required_artifacts.items()):
             if key == "junit":
                 present = (
@@ -320,6 +461,20 @@ def evaluate(
     except ValueError:
         schema_version = 0
     require("QTS_SCHEMA_VERSION", "SCHEMA_VERSION_MISSING", schema_version > 0)
+    if protected:
+        require(
+            "QTS_SCHEMA_VERSION",
+            "MANIFEST_SCHEMA_MISMATCH",
+            schema_version == (release_manifest or {}).get("schema_version_applied"),
+        )
+    if report.deploy_mode != "upgrade":
+        require(
+            "QTS_PREVIOUS_IMAGE_DIGEST",
+            "FIRST_INSTALL_HAS_PREVIOUS_DIGEST",
+            not _text(environ, "QTS_PREVIOUS_IMAGE_DIGEST"),
+        )
+    if bootstrap:
+        return report
     schema_path = _text(environ, "QTS_SCHEMA_COMPAT_EVIDENCE_PATH")
     if host_evidence:
         schema_evidence = _read_json(schema_path) if schema_path else None
@@ -339,6 +494,8 @@ def evaluate(
         checked.append("QTS_SCHEMA_COMPAT_EVIDENCE_PATH")
         report.warnings.append(Issue("HOST_EVIDENCE_DEFERRED", "QTS_SCHEMA_COMPAT_EVIDENCE_PATH"))
 
+    if report.deploy_mode == "activate":
+        return report
     previous_digest = _normalise_digest(_text(environ, "QTS_PREVIOUS_IMAGE_DIGEST"))
     require(
         "QTS_PREVIOUS_IMAGE_DIGEST",
@@ -413,6 +570,7 @@ def main() -> int:
         environ.update(_load_env_file(args.env_file))
     manifest = None
     if args.release_manifest:
+        environ.setdefault("QTS_DEPLOY_MODE", "upgrade")
         manifest = _read_json(str(args.release_manifest))
         if manifest is None:
             print(

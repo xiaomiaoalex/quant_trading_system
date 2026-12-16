@@ -409,9 +409,15 @@ def test_demo_overlay_and_dockerfile_keep_the_single_foundation_stack():
     base = yaml.load(compose_text, Loader=_ComposeLoader)
     overlay = yaml.load(overlay_text, Loader=_ComposeLoader)
 
-    # The overlay specialises exactly the foundation services; it neither adds
-    # a second app stack nor drops one, and there is exactly one postgres.
-    assert set(overlay["services"]) == set(base["services"])
+    assert "web" not in base["services"]
+    assert set(overlay["services"]) == set(base["services"]) | {"web"}
+    web = overlay["services"]["web"]
+    assert "QTS_DEMO_UI_IMAGE:?" in web["image"]
+    assert "build" not in web and "command" not in web and "entrypoint" not in web
+    assert web["depends_on"] == {"control": {"condition": "service_healthy"}}
+    assert web["user"] == "101:101" and web["read_only"] is True
+    assert web["cap_drop"] == ["ALL"]
+    assert web["labels"]["com.qts.environment"] == "demo"
     assert sum(1 for name in base["services"] if "postgres" in name) == 1
 
     app_services = {
