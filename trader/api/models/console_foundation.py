@@ -12,6 +12,8 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
+from trader.trading.strategy_management import managed_active
+
 
 def _iso_from_ms(value: Any) -> Optional[str]:
     if value is None:
@@ -47,6 +49,8 @@ class RuntimeObservation(BaseModel):
     observed_at: Optional[str] = None
     config: ExecutionConfigSummary = Field(default_factory=ExecutionConfigSummary)
     strategy: Optional[ExecutionStrategyIdentity] = None
+    strategy_manager: bool = False
+    managed_active: bool = False
 
 
 OBSERVATION_MAX_AGE_MS = 30_000
@@ -150,6 +154,8 @@ def from_published_runtime(
             ),
         ),
         strategy=strategy,
+        strategy_manager=bool(runtime.get("strategy_manager")),
+        managed_active=bool(runtime.get("strategy_manager")) and managed_active(state),
     )
     status = _observation_status(execution, lease=lease)
     raw_environment = str(runtime.get("execution_environment") or "").strip().lower()

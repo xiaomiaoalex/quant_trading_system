@@ -1018,6 +1018,20 @@ flowchart TB
   余额/持仓/预约/可用预算/权益，阶段 4 可直接读取。初始资金分配必须显式，剩余留在
   `UNALLOCATED`，不按策略隐式归集，也不做任何内部撮合或净额。
 
+### 8.2.1 官方 Demo 的受控多策略管理器
+
+- `QTS_DEMO_STRATEGY_MANAGER=1` 只在官方 Spot Demo 拓扑启用，并同时注入 Control 与
+  Execution。它不与旧的 `QTS_STRATEGY_MODULE` 单插件启动路径混用；Demo overlay
+  固定 `binance_spot_demo`、`BTCUSDT` 和 `BTC/USDT` instrument，策略目录仅暴露已安装
+  且源码哈希可验证的受控策略。
+- `trader/runtime/strategy_manager.py` 是单 Execution owner 内的调度器；每个策略有
+  独立 runner、`book:{strategy_id}`、deployment id、revision、owner/lease 和预热状态。
+  Control 只通过 `/v1/trading/strategies*` 持久化命令，Execution 才消费命令、读取已收盘
+  1m bar 并调用统一订单/风控/账本入口。
+- `LOAD`/`CONFIGURE`/`ALLOCATE`/`START`/`STOP` 逐策略幂等且受 revision 保护；启动前必须
+  显式从 `UNALLOCATED` 划拨预算。`STOP` 只停止对应 runner，不自动撤单或平仓；运行时
+  owner、lease、code hash、book 或风控事实漂移会阻断该策略，不能 fail-open。
+
 ### 8.3 阶段 3 已实现：closed-bar 决策输入与资格链（2026-11-03）
 
 本节是阶段 3 对第 8 / 8.2 节的增量事实；接口细节见 `docs/INTERFACE_CONTRACTS.md` 13.15。

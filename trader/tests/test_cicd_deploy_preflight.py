@@ -121,6 +121,33 @@ def test_complete_demo_configuration_passes(evidence_files):
     assert report.release_digest == RELEASE_DIGEST
 
 
+def test_managed_strategy_demo_configuration_passes_without_legacy_plugin(evidence_files):
+    env = _env(evidence_files) | {
+        "QTS_DEMO_STRATEGY_MANAGER": "1",
+        "QTS_SYMBOLS": "BTCUSDT",
+        "QTS_INSTRUMENTS": '{"BTCUSDT":["BTC","USDT"]}',
+        "QTS_STRATEGY_MODULE": "",
+        "QTS_STRATEGY_WARMUP_EVENTS": "0",
+        "QTS_DEPLOYMENT_ID": "",
+    }
+    report = evaluate(env, now_ms=NOW_MS)
+    assert report.ok is True
+    assert report.errors == []
+
+
+def test_managed_strategy_demo_rejects_legacy_plugin_configuration(evidence_files):
+    env = _env(evidence_files) | {
+        "QTS_DEMO_STRATEGY_MANAGER": "1",
+        "QTS_SYMBOLS": "BTCUSDT",
+        "QTS_INSTRUMENTS": '{"BTCUSDT":["BTC","USDT"]}',
+        "QTS_STRATEGY_MODULE": "trader.strategies.momentum",
+        "QTS_STRATEGY_WARMUP_EVENTS": "200",
+        "QTS_DEPLOYMENT_ID": "",
+    }
+    report = evaluate(env, now_ms=NOW_MS)
+    assert "STRATEGY_MODULE_INCOMPATIBLE" in _codes(report)
+
+
 def test_remote_preflight_defers_host_evidence(evidence_files):
     env = _env(evidence_files)
     evidence_files["dr"].unlink()

@@ -24,6 +24,7 @@
 | `QTS_WORKER_LEASE_SECONDS` | 30 | 研究 worker 租约 |
 | `QTS_WORKER_POLL_SECONDS` | 2 | 空队列轮询间隔 |
 | `QTS_STRATEGY_MODULE` | 空 | 可选已安装 `trader.strategies.*` 插件；空时只提供人工命令执行能力 |
+| `QTS_DEMO_STRATEGY_MANAGER` | 0 | 官方 Spot Demo 管理器开关；设为 `1` 后由控制台管理每策略的加载、配置、划拨、启动和停止 |
 | `QTS_STRATEGY_CONFIG` | `{}` | 插件初始化配置 JSON |
 | `QTS_DEPLOYMENT_ID` | 空 | 启用策略时必填，稳定策略实例 ID |
 | `QTS_INSTRUMENTS` | `{}` | 显式 symbol→`[base_asset, quote_asset]` JSON；启用策略时必填 |
@@ -95,6 +96,22 @@ $env:QTS_INSTRUMENTS = '{"BTCUSDT":["BTC","USDT"]}'
 $env:QTS_STRATEGY_WARMUP_EVENTS = "26"   # 至少覆盖最慢指标回看窗口
 ```
 
+### 2.0.1 官方 Demo 管理策略模式
+
+`deploy/compose.demo.yml` 将 `QTS_DEMO_STRATEGY_MANAGER=1` 同时注入 Control 与
+Execution，并固定 `BTCUSDT` / `BTC,USDT` instrument；旧的
+`QTS_STRATEGY_MODULE`、`QTS_DEPLOYMENT_ID` 和 warmup 配置被清空，避免两套策略
+执行器并存。管理器只允许 `binance_spot_demo`、Demo Execution 当前 owner/lease
+和已安装目录中的 `ema_cross_btc`、`rsi_grid`、`dca_btc`。
+
+控制台通过 `/v1/trading/strategies` 读取卡片事实，并向
+`/v1/trading/strategies/{strategy_id}/commands` 提交 `LOAD`、`CONFIGURE`、
+`ALLOCATE`、`START`、`STOP`。每个策略使用稳定的 `book:{strategy_id}`；必须先从
+`UNALLOCATED` 显式划拨资金，再启动。`STOP` 只停止该策略 runner，不自动撤单或平仓。
+管理器仍复用统一订单、账本、租约和风控入口；行情必须是已收盘 1m bar，预热完成前
+不产生订单。`START`/`STOP` 的受理 receipt 不是运行效果，须以同一命令状态、策略卡片、
+资金簿和订单/成交事实共同核对。
+
 新 `UnifiedStrategyRunner` 接受显式市场事件 ID，经相同账户风控/订单入口执行；
 不维护旧 Runner 的累计 committed exposure。重复已受理事件复用持久命令，
 策略数量保持原值，现货 SHORT/CLOSE_SHORT 与复杂条件意图明确拒绝。
@@ -128,7 +145,7 @@ $env:QTS_STRATEGY_WARMUP_EVENTS = "26"   # 至少覆盖最慢指标回看窗口
    运行观察的有效期为 30 秒；短程测试可将周期对账间隔设为 20 秒，为网络延迟留余量。
    观察过期、租约无法确认或正在对账时，暂停新增风险，读取新事实，不能延长有效期冒充就绪。
 3. **分配预算**：通过 `POST /v1/trading/allocations` 显式划拨模拟资金至
-   `book:<策略模块路径>`。每次先查同一账户与资金簿，保存唯一命令 ID，等执行确认并核对
+   `book:{strategy_id}`（旧单插件模式才使用模块路径作为 strategy id）。每次先查同一账户与资金簿，保存唯一命令 ID，等执行确认并核对
    `/v1/trading/books`。准备仓位如有需要，单列人工部署 ID，不计为策略成交。
 4. **加载与运行**：按上面的启动配置固定模块、参数和部署 ID。核对 `status=current`、
    `execution_environment=DEMO`、策略配置摘要、资金簿及预热状态；只等待自然信号。
@@ -164,8 +181,10 @@ npm run dev
 safety gate、brokers、portfolio、reconciler report、strategies 读取、deployment
 events、events、allocations 读取）由 `trader/api/routes/control_views.py` 从统一账户
 聚合提供。旧策略动态生命周期（load/start/stop/pause/resume）、replay/snapshot 和
-legacy backtest/candidate 页面随旧 Runner 退休；策略通过 `QTS_STRATEGY_MODULE` /
-`QTS_STRATEGY_CONFIG` 配置并随执行进程启动，研究回测使用 `/v1/research/backtests`。
+legacy backtest/candidate 页面随旧 Runner 退休；默认单插件策略仍通过
+`QTS_STRATEGY_MODULE` / `QTS_STRATEGY_CONFIG` 配置并随执行进程启动；官方 Demo
+启用 `QTS_DEMO_STRATEGY_MANAGER=1` 时改用上述策略管理路由。研究回测使用
+`/v1/research/backtests`，不把研究结果当作 Demo 运行准入。
 
 历史归档导入已改为独立进程：`python -m trader.runtime.history_worker_main`
 （同一数据库只会有一个 owner，靠 PostgreSQL session advisory lock 保证）。
@@ -176,9 +195,9 @@ legacy backtest/candidate 页面随旧 Runner 退休；策略通过 `QTS_STRATEG
   `/v1/portfolio-autopilot*`、`/v1/allocations` 写入：由 `/v1/research/backtests` 与
   `/v1/trading/allocations`（book 显式划拨）替代；旧回测报告文件不删除。
 - `/v1/strategies/*` 动态 load/start/stop/pause/resume、`/v1/safety-gate` 旧进程内开关：
-  返回 410 `LEGACY_STRATEGY_LIFECYCLE_RETIRED`；策略由 `QTS_STRATEGY_MODULE` /
-  `QTS_STRATEGY_CONFIG` 配置并随执行进程启动，安全闸门映射为持久
-  `BLOCK_NEW_RISK` / `RESUME_NEW_RISK` 命令。
+  返回 410 `LEGACY_STRATEGY_LIFECYCLE_RETIRED`；Demo 管理器仅通过
+  `/v1/trading/strategies*` 提供受控的 `LOAD`/`CONFIGURE`/`ALLOCATE`/`START`/`STOP`，
+  安全闸门仍映射为持久 `BLOCK_NEW_RISK` / `RESUME_NEW_RISK` 命令。
 - `/v1/replay*`、`/v1/snapshots*`：返回 410 `LEGACY_REPLAY_RETIRED`；研究回放使用新研究
   runtime，操作员对账使用 `/v1/reconciler/report` 与 `/v1/trading/metrics`。
 - 保留并迁移：monitor/orders/executions/brokers/portfolio 读取、killswitch/safety-gate、

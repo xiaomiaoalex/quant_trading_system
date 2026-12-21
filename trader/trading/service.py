@@ -45,6 +45,7 @@ from trader.trading.risk import (
     available_balance,
     valuation_complete,
 )
+from trader.trading.strategy_management import managed_active
 
 TERMINAL_COMMAND = {"CONFIRMED", "FAILED"}
 # Terminal foreign orders carry no live exposure. FILLED is deliberately absent:
@@ -177,6 +178,13 @@ class TradingService:
             # already hold an order this account cannot see or account for.
             if self._pending_unknown_commands(state):
                 raise NotReady("UNKNOWN_COMMAND_PENDING")
+            if self.defer_send and managed_active(state):
+                raise RiskRejected("MANAGED_STRATEGY_ACTIVE")
+            for managed in state.control.get("managed_strategies", {}).values():
+                if command.book_id == managed["book_id"] and (
+                    self.defer_send or actor != f"strategy:{command.deployment_id}"
+                ):
+                    raise RiskRejected("MANAGED_BOOK_RESERVED")
 
             # Admission, the account hold, the book hold and the order intent
             # commit atomically; a failure in any layer rolls everything back.
@@ -256,6 +264,11 @@ class TradingService:
                 if existing.payload_hash != payload_hash:
                     raise Conflict("COMMAND_ID_REUSED_WITH_DIFFERENT_PARAMETERS")
                 return self._receipt(state, existing)
+            if any(
+                item["book_id"] == book_id
+                for item in state.control.get("managed_strategies", {}).values()
+            ):
+                raise TradingError("MANAGED_BOOK_RESERVED")
             record = CommandRecord(
                 command_id=command_id,
                 cl_ord_id="",
@@ -502,6 +515,8 @@ class TradingService:
         records = sorted(state.commands.values(), key=lambda record: record.kind == "CONTROL")
         for record in records:
             if record.status != "QUEUED":
+                continue
+            if record.kind == "STRATEGY":
                 continue
             if record.kind == "CONTROL":
                 request = state.control.get("requests", {}).get(record.command_id)
@@ -1089,7 +1104,9 @@ class TradingService:
         request = requests.get(record.command_id) if isinstance(requests, dict) else {}
         if not isinstance(request, dict):
             request = {}
-        action = request.get("action") if record.kind == "CONTROL" else record.kind
+        if record.kind == "STRATEGY":
+            request = record.request
+        action = request.get("action") if record.kind in {"CONTROL", "STRATEGY"} else record.kind
         evidence = request.get("evidence")
         if not isinstance(evidence, dict):
             evidence = None
@@ -1425,6 +1442,23 @@ class TradingService:
                 return False
             if require_no_unknown and self._pending_unknown_commands(state):
                 return False
+            if record.kind == "PLACE" and state.control.get("managed_strategies"):
+                order = state.orders[record.cl_ord_id]
+                for name, row in state.control["managed_strategies"].items():
+                    if row["book_id"] == order.command.book_id and (
+                        row["status"] != "RUNNING"
+                        or order.command.deployment_id != row["deployment_id"]
+                        or row["manager_id"]
+                        != state.control.get("runtime", {}).get("strategy_manager")
+                        or any(
+                            item.kind == "STRATEGY"
+                            and item.status == "QUEUED"
+                            and item.request["strategy_id"] == name
+                            and item.request["action"] == "STOP"
+                            for item in state.commands.values()
+                        )
+                    ):
+                        return False
             record.status = "SENDING"
             return True
 
@@ -2211,6 +2245,11 @@ class TradingService:
         request = record.request or {}
         if not request:
             raise TradingError("ALLOCATION_REQUEST_MISSING")
+        if any(
+            item["book_id"] == request["book_id"]
+            for item in state.control.get("managed_strategies", {}).values()
+        ):
+            raise TradingError("MANAGED_BOOK_RESERVED")
         try:
             amount = Decimal(str(request.get("amount")))
         except (ArithmeticError, TypeError, ValueError):

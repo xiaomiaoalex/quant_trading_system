@@ -6,7 +6,15 @@ from copy import deepcopy
 from decimal import Decimal
 
 from .books import migrate_book_ledger
-from .models import AccountState, BookLedger, CommandRecord, Hold, OrderAggregate, PlaceOrderCommand
+from .models import (
+    AccountState,
+    BookLedger,
+    CommandRecord,
+    Hold,
+    NotReady,
+    OrderAggregate,
+    PlaceOrderCommand,
+)
 
 
 def _decode_book(book_id: str, value: dict) -> BookLedger:
@@ -96,9 +104,11 @@ class MemoryTradingStore:
             self._leases[scope]["expired"] = True
 
     @asynccontextmanager
-    async def transaction(self, account_id):
+    async def transaction(self, account_id, *, lease: tuple[str, int] | None = None):
         lock = self._locks.setdefault(account_id, asyncio.Lock())
         async with lock:
+            if lease is not None and not await self.renew_lease(f"trading:{account_id}", *lease):
+                raise NotReady("EXECUTION_INSTANCE_CONFLICT")
             state = deepcopy(self._states.get(account_id, AccountState(account_id)))
             yield state
             state.version += 1

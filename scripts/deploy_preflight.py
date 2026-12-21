@@ -178,7 +178,10 @@ def _check_demo_settings(
             require(key, "BOOTSTRAP_EXECUTION_INPUT_FORBIDDEN", not _text(environ, key))
         report.warnings.append(Issue("BOOTSTRAP_NOT_TRADING_READY", "QTS_DEPLOY_MODE"))
         return
-    for key in ("QTS_DEPLOYMENT_ID", "QTS_S3_BUCKET", "QTS_S3_ACCESS_KEY", "QTS_S3_SECRET_KEY"):
+    execution_keys = ("QTS_S3_BUCKET", "QTS_S3_ACCESS_KEY", "QTS_S3_SECRET_KEY")
+    if _text(environ, "QTS_DEMO_STRATEGY_MANAGER") != "1":
+        execution_keys = ("QTS_DEPLOYMENT_ID", *execution_keys)
+    for key in execution_keys:
         value = _text(environ, key)
         require(key, "EXECUTION_SETTING_MISSING", bool(value) and not _is_placeholder(value))
     endpoint = _text(environ, "QTS_S3_ENDPOINT_URL")
@@ -292,18 +295,45 @@ def evaluate(
     if symbols and instruments:
         missing = sorted(symbol for symbol in symbols if symbol not in instruments)
         require("QTS_INSTRUMENTS", "INSTRUMENT_SYMBOL_MISMATCH", not missing)
+    manager_setting = _text(environ, "QTS_DEMO_STRATEGY_MANAGER")
+    require(
+        "QTS_DEMO_STRATEGY_MANAGER",
+        "STRATEGY_MANAGER_SETTING_INVALID",
+        manager_setting in {"", "0", "1"},
+    )
+    manager_mode = manager_setting == "1"
     strategy_module = _text(environ, "QTS_STRATEGY_MODULE")
-    if not bootstrap:
+    try:
+        warmup = int(_text(environ, "QTS_STRATEGY_WARMUP_EVENTS") or "0")
+    except ValueError:
+        warmup = 0
+    if manager_mode:
+        require(
+            "QTS_STRATEGY_MODULE",
+            "STRATEGY_MODULE_INCOMPATIBLE",
+            not strategy_module,
+        )
+        require(
+            "QTS_STRATEGY_WARMUP_EVENTS",
+            "STRATEGY_WARMUP_INCOMPATIBLE",
+            warmup == 0,
+        )
+        require(
+            "QTS_SYMBOLS",
+            "STRATEGY_MANAGER_SYMBOLS_INVALID",
+            symbols == ["BTCUSDT"],
+        )
+        require(
+            "QTS_INSTRUMENTS",
+            "STRATEGY_MANAGER_INSTRUMENTS_INVALID",
+            instruments == {"BTCUSDT": ["BTC", "USDT"]},
+        )
+    elif not bootstrap:
         require(
             "QTS_STRATEGY_MODULE",
             "STRATEGY_MODULE_MISSING",
             bool(strategy_module) and not _is_placeholder(strategy_module),
         )
-    try:
-        warmup = int(_text(environ, "QTS_STRATEGY_WARMUP_EVENTS") or "0")
-    except ValueError:
-        warmup = 0
-    if not bootstrap:
         require("QTS_STRATEGY_WARMUP_EVENTS", "STRATEGY_WARMUP_MISSING", warmup > 0)
 
     def _external_alert_ok(url: str) -> bool:

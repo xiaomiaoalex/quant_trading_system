@@ -24,6 +24,7 @@ from trader.api.routes import (
     research,
     risk,
     sse,
+    strategy_management,
     trading,
 )
 
@@ -63,6 +64,7 @@ def create_trading_app(
     app.add_middleware(SessionMiddleware)
     app.include_router(health.router)
     app.include_router(trading.router)
+    app.include_router(strategy_management.router)
     app.include_router(console_foundation.router)
     app.include_router(control_views.router)
     # Non-execution surfaces migrated from the retired process: durable

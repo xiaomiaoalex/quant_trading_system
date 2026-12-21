@@ -147,6 +147,15 @@ def test_merged_config_is_isolated_and_never_builds():
     assert services["alert-sink"]["image"] == services["control"]["image"]
     assert not any(mount["type"] == "bind" for mount in services["alert-sink"]["volumes"])
     assert execution_env["QTS_DEPLOYMENT_ROLE"] == "DEMO"
+    assert (
+        control_env["QTS_DEMO_STRATEGY_MANAGER"]
+        == execution_env["QTS_DEMO_STRATEGY_MANAGER"]
+        == "1"
+    )
+    assert execution_env["QTS_SYMBOLS"] == "BTCUSDT"
+    assert execution_env["QTS_INSTRUMENTS"] == '{"BTCUSDT":["BTC","USDT"]}'
+    assert execution_env["QTS_STRATEGY_MODULE"] == ""
+    assert execution_env["QTS_DEPLOYMENT_ID"] == ""
     assert "index.html" in " ".join(web["healthcheck"]["test"])
     assert control_env["QTS_ORIGIN"] == "http://127.0.0.1:18091"
     assert control_env["BINANCE_ENV"] == "demo"

@@ -286,6 +286,18 @@ async def _market_loop(runtime, broker, instruments, interval, poll_seconds):
         await asyncio.sleep(poll_seconds)
 
 
+async def managed_history(clock: VenueClock, broker, count: int) -> list:
+    await clock.sync()
+    rows = await broker.get_klines("BTCUSDT", interval="1m", limit=count + 2)
+    completed = []
+    now = clock()
+    for row in sorted(rows, key=lambda value: int(value[0])):
+        bar = _kline_observation("BTCUSDT", row, "1m")
+        if bar.available_at_ms <= now:
+            completed.append(bar)
+    return completed[-count:]
+
+
 async def run():
     credentials = require_execution_credentials()
     api_key = credentials.api_key
@@ -449,6 +461,15 @@ async def run():
             deployment_role=str(os.getenv("QTS_DEPLOYMENT_ROLE", "")).strip().upper() or None,
             dr_gate=dr_gate_from_env(),
         )
+        manager = None
+        if os.getenv("QTS_DEMO_STRATEGY_MANAGER") == "1":
+            from functools import partial
+
+            from trader.runtime.strategy_manager import DemoStrategyManager
+
+            if credentials.environment != "demo" or instruments.get("BTCUSDT") != ("BTC", "USDT"):
+                raise ValueError("DEMO_STRATEGY_MANAGER_UNSAFE_TOPOLOGY")
+            manager = DemoStrategyManager(runtime, partial(managed_history, clock, broker))
         started = await runtime.start()
         health_path = os.getenv("QTS_EXECUTION_HEALTH_FILE", "")
         if health_path:
@@ -479,6 +500,8 @@ async def run():
         if runtime.strategy_runner is not None and started:
             # Rebuild indicator state before the strategy may produce output.
             await enforce_strategy_warmup(runtime)
+        if manager is not None:
+            market_task = asyncio.create_task(manager.run())
         if plugin is not None:
             market_interval = os.getenv("QTS_STRATEGY_MARKET_INTERVAL", warmup_interval)
             market_task = asyncio.create_task(

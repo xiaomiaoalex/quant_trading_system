@@ -158,6 +158,7 @@ class TradingRuntime:
         self.private_session = None
         self._private_started = False
         self.strategy_runner = None
+        self.strategy_manager_id: str | None = None
         self.strategy_config_identity: dict[str, Any] | None = None
         self.execution_environment: str | None = None
         self.deployment_role: str | None = None
@@ -554,6 +555,8 @@ class TradingRuntime:
         strategy = self._strategy_metadata()
         if strategy is not None:
             runtime_state["strategy"] = strategy
+        if self.strategy_manager_id:
+            runtime_state["strategy_manager"] = self.strategy_manager_id
         async with self.store.transaction(self.account_id) as state:
             state.control["runtime"] = runtime_state
 

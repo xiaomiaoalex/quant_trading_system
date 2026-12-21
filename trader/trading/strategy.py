@@ -175,6 +175,7 @@ class UnifiedStrategyRunner:
         self.warmup_source = warmup_source
         self._on_block = on_block
         self._observations = 0
+        self.last_signal: str | None = None
         self._symbol_observations: dict[str, int] = {}
         # Replayed duplicate bars must never inflate the warm-up count, and a
         # late older bar must never be fed after a newer one for that symbol.
@@ -428,6 +429,7 @@ class UnifiedStrategyRunner:
         observation_key = window["bar_id"]
         open_ms = window["open_ms"]
         async with self._lock:
+            self.last_signal = None
             # Accepted decisions survive runner/process restart. Returning the
             # existing command never re-invokes a stateful plugin or venue IO.
             if self.runtime.service is not None:
@@ -481,6 +483,7 @@ class UnifiedStrategyRunner:
                 return None
             if signal is None:
                 return None
+            self.last_signal = str(getattr(signal.signal_type, "value", signal.signal_type))
             if signal.symbol != data.symbol:
                 raise TradingError("STRATEGY_SIGNAL_INSTRUMENT_MISMATCH")
             # The signal was produced by a closed bar (enforced above), so the

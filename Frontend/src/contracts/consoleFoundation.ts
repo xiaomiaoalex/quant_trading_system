@@ -22,6 +22,8 @@ export const RuntimeObservationSchema = z.object({
   observed_at: z.string().nullable(),
   config: ExecutionConfigSummarySchema,
   strategy: ExecutionStrategyIdentitySchema.nullable(),
+  strategy_manager: z.boolean().optional(),
+  managed_active: z.boolean().optional(),
 })
 
 export const ControlAdmissionSchema = z.object({
@@ -50,6 +52,8 @@ export const TradingHealthSchema = z.object({
   ready: z.boolean(),
   reasons: z.array(z.string()),
   account_id: z.string().nullable().optional(),
+  instance_owner: z.string().optional(),
+  lease_token: z.string().optional(),
   release: z.object({
     release_id: z.string(),
     commit: z.string(),

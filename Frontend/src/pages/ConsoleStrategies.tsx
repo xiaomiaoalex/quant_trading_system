@@ -1,28 +1,32 @@
 import { Link } from 'react-router-dom'
 import { useStrategyRegistry, useLoadedStrategies } from '@/hooks'
 import { RuntimeFactsPanel, HealthReasonsPanel } from '@/components/console'
+import { StrategyManager } from '@/components/console/StrategyManager'
 import { StrategyObservationPanel } from '@/components/console/StrategyObservationPanel'
 import { useConsoleFoundation } from '@/hooks/useConsoleFoundation'
+import { hasStrategyManager } from '@/hooks/useStrategyManager'
 import { PageHeader } from '@/components/layout'
 import { EmptyState, ErrorState, LoadingState } from '@/components/ui'
 
 export function ConsoleStrategies() {
-  const registry = useStrategyRegistry()
-  const loaded = useLoadedStrategies()
-  const { facts, health, healthError, factsError, isRefreshing, refetch } = useConsoleFoundation()
+  const foundation = useConsoleFoundation()
+  const { facts, health, healthError, factsError, isRefreshing, refetch } = foundation
+  const managed = hasStrategyManager(facts)
 
   return (
     <div className="min-h-screen bg-gray-900">
       <PageHeader title="策略">
         <button
           type="button"
-          onClick={() => void refetch()}
+          onClick={() => {
+            void refetch()
+          }}
           className="rounded-md bg-gray-800 px-3 py-1.5 text-sm font-medium text-gray-300 hover:bg-gray-700 focus-visible:ring-2 focus-visible:ring-gray-500"
         >
           刷新
         </button>
       </PageHeader>
-      <div className="space-y-6 p-6">
+      <div className="space-y-6 p-3 sm:p-6">
         <nav aria-label="Demo 交易旅程" className="flex flex-wrap gap-2 text-sm">
           <Link
             to="/research"
@@ -43,6 +47,34 @@ export function ConsoleStrategies() {
             查看风险控制事实
           </Link>
         </nav>
+        {managed ? (
+          <StrategyManager foundation={foundation} />
+        ) : !facts && !factsError && (foundation.isLoading || isRefreshing) ? (
+          <LoadingState message="正在确认策略运行环境…" />
+        ) : (
+          <>
+            <LegacyStrategyCatalog />
+            <StrategyObservationPanel
+              facts={facts}
+              requestActive={isRefreshing}
+              refreshFailed={Boolean(factsError)}
+            />
+          </>
+        )}
+        <HealthReasonsPanel health={health} error={healthError} />
+        <RuntimeFactsPanel facts={facts} requestActive={isRefreshing} refreshFailed={Boolean(factsError)} />
+        {factsError && <div role="alert" className="text-sm text-red-300">{factsError}</div>}
+      </div>
+    </div>
+  )
+}
+
+function LegacyStrategyCatalog() {
+  const registry = useStrategyRegistry()
+  const loaded = useLoadedStrategies()
+
+  return (
+    <>
         {registry.isLoading || loaded.isLoading ? <LoadingState message="正在读取策略目录与运行观察…" /> : null}
         {registry.isError || loaded.isError ? (
           <ErrorState
@@ -106,15 +138,6 @@ export function ConsoleStrategies() {
           )}
         </section>
 
-        <StrategyObservationPanel
-          facts={facts}
-          requestActive={isRefreshing}
-          refreshFailed={Boolean(factsError)}
-        />
-        <HealthReasonsPanel health={health} error={healthError} />
-        <RuntimeFactsPanel facts={facts} requestActive={isRefreshing} refreshFailed={Boolean(factsError)} />
-        {factsError && <div role="alert" className="text-sm text-red-300">{factsError}</div>}
-      </div>
-    </div>
+    </>
   )
 }
