@@ -4,7 +4,11 @@ from statistics import mean, stdev
 
 import pytest
 
-from trader.trading.strategy_performance import performance_view, update_performance
+from trader.trading.strategy_performance import (
+    performance_view,
+    settled_performance,
+    update_performance,
+)
 
 MINUTE_MS = 60_000
 START_MS = 1_700_000_000_123
@@ -164,6 +168,55 @@ def test_small_book_changes_survive_json_and_low_caller_precision():
     assert view["pnl"] == "0.00000001"
     assert Decimal(view["total_return"]) == Decimal("1e-17")
     assert Decimal(view["benchmark_return"]) > 0
+
+
+def test_stopped_equity_includes_opening_inventory_and_booked_fees_without_replaying_returns():
+    state = _record(None, 0, 100, 100)
+    state["opening_btc"] = "0.5"
+    state = _record(state, 1, 110, 120)
+    before = json.dumps(state)
+    end = START_MS + 2 * MINUTE_MS
+    entries = [
+        {"asset": "BTC", "delta": "-0.1", "occurred_at_ms": end},
+        {"asset": "USDT", "delta": "11", "occurred_at_ms": end},
+        {"asset": "BTC", "delta": "-0.001", "occurred_at_ms": end},
+    ]
+    settled = settled_performance(state, at_ms=end - 1, entries=entries)
+    assert json.dumps(state) == before
+    view = performance_view(settled)
+    assert view["equity"] == "108.88" and view["pnl"] == "8.88"
+    assert view["total_return"] == "0.0888" and view["benchmark_return"] == "0.2"
+    assert view["samples"] == 1 and view["as_of_ms"] == end
+    assert view["curve"][-1] == {"at_ms": end, "equity": "108.88"}
+    assert Decimal(view["max_drawdown"]) == pytest.approx(Decimal("1.12") / 110)
+    assert settled["returns"] == state["returns"]
+    assert settled["active_returns"] == state["active_returns"]
+    assert settled_performance(state, at_ms=end - 1, entries=entries) == settled
+
+
+def test_same_bar_settlement_does_not_duplicate_points_or_invent_unsupported_asset_marks():
+    state = _record(None, 0, 100, 100)
+    state["opening_btc"] = "0"
+    charge = {"asset": "USDT", "delta": "-0.01", "occurred_at_ms": START_MS}
+    settled = settled_performance(state, at_ms=START_MS, entries=[charge])
+    view = performance_view(settled)
+    assert view["curve"] == [{"at_ms": START_MS, "equity": "99.99"}]
+    assert view["initial_equity"] == "100" and view["samples"] == 0
+    charge["asset"] = "BNB"
+    assert settled_performance(state, at_ms=START_MS, entries=[charge]) is None
+
+
+def test_fee_free_late_fill_advances_settlement_time_without_sampling_a_flat_minute():
+    state = _record(None, 0, 100, 100)
+    state["opening_btc"] = "0"
+    filled = START_MS + 1234
+    entries = [
+        {"asset": "BTC", "delta": "0.1", "occurred_at_ms": filled},
+        {"asset": "USDT", "delta": "-10", "occurred_at_ms": filled},
+    ]
+    view = performance_view(settled_performance(state, at_ms=START_MS, entries=entries))
+    assert view["as_of_ms"] == filled
+    assert view["equity"] == "100" and view["pnl"] == "0" and view["samples"] == 0
 
 
 @pytest.mark.parametrize(

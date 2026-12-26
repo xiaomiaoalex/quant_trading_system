@@ -4,7 +4,7 @@ import json
 from contextlib import asynccontextmanager
 
 from .migrations import initialize_trading_schema
-from .models import AccountState, json_value
+from .models import AccountState, NotReady, json_value
 from .store import decode_state
 
 
@@ -24,7 +24,7 @@ class PostgresTradingStore:
             return False
 
     @asynccontextmanager
-    async def transaction(self, account_id):
+    async def transaction(self, account_id, *, lease: tuple[str, int] | None = None):
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 await conn.execute(
@@ -39,6 +39,13 @@ class PostgresTradingStore:
                 old_execs = set(state.executions)
                 old_ledger = len(state.ledger)
                 old_events = len(state.events)
+                if lease is not None and not await conn.fetchval(
+                    """SELECT 1 FROM trading_runtime_leases WHERE scope=$1 AND owner=$2
+                       AND fencing_token=$3 AND expires_at>clock_timestamp() FOR SHARE""",
+                    f"trading:{account_id}",
+                    *lease,
+                ):
+                    raise NotReady("EXECUTION_INSTANCE_CONFLICT")
                 yield state
                 state.version += 1
                 await self._write_query_projections(conn, state)
@@ -155,26 +162,22 @@ class PostgresTradingStore:
             )
 
     async def acquire_lease(self, scope: str, owner: str, lease_seconds: int = 30):
+        """Use the full transaction ID so a clean release cannot reset the generation."""
         async with self.pool.acquire() as conn:
-            await conn.execute(
-                """INSERT INTO trading_runtime_leases(scope,owner,fencing_token,expires_at)
-                   VALUES($1,$2,1,clock_timestamp()+$3*interval '1 second')
-                   ON CONFLICT (scope) DO NOTHING""",
-                scope,
-                owner,
-                lease_seconds,
-            )
-            row = await conn.fetchrow(
-                """UPDATE trading_runtime_leases SET
-                     fencing_token=CASE WHEN owner=$2 THEN fencing_token ELSE fencing_token+1 END,
-                     owner=$2, expires_at=clock_timestamp()+$3*interval '1 second'
-                   WHERE scope=$1 AND (owner=$2 OR expires_at < clock_timestamp())
+            return await conn.fetchval(
+                """INSERT INTO trading_runtime_leases AS current_lease
+                       (scope,owner,fencing_token,expires_at)
+                   VALUES($1,$2,txid_current(),clock_timestamp()+$3*interval '1 second')
+                   ON CONFLICT (scope) DO UPDATE SET
+                     fencing_token=EXCLUDED.fencing_token, owner=EXCLUDED.owner,
+                     expires_at=clock_timestamp()+$3*interval '1 second'
+                   WHERE current_lease.expires_at <= clock_timestamp()
+                     AND current_lease.fencing_token < EXCLUDED.fencing_token
                    RETURNING fencing_token""",
                 scope,
                 owner,
                 lease_seconds,
             )
-        return None if row is None else int(row["fencing_token"])
 
     async def renew_lease(
         self, scope: str, owner: str, token: int, lease_seconds: int = 30
@@ -182,7 +185,7 @@ class PostgresTradingStore:
         async with self.pool.acquire() as conn:
             row = await conn.fetchval(
                 """UPDATE trading_runtime_leases SET expires_at=clock_timestamp()+$4*interval '1 second'
-                   WHERE scope=$1 AND owner=$2 AND fencing_token=$3 AND expires_at >= clock_timestamp()
+                   WHERE scope=$1 AND owner=$2 AND fencing_token=$3 AND expires_at > clock_timestamp()
                    RETURNING 1""",
                 scope,
                 owner,

@@ -167,6 +167,11 @@ def _check_demo_settings(
         )
     secret_paths = ("BINANCE_API_KEY_FILE_PATH", "BINANCE_SECRET_KEY_FILE_PATH")
     if mode == "bootstrap":
+        require(
+            "QTS_DEMO_STRATEGY_MANAGER",
+            "BOOTSTRAP_EXECUTION_INPUT_FORBIDDEN",
+            environ.get("QTS_DEMO_STRATEGY_MANAGER", "") in {"", "0"},
+        )
         for key in (
             *secret_paths,
             "QTS_STRATEGY_MODULE",
@@ -178,8 +183,8 @@ def _check_demo_settings(
             require(key, "BOOTSTRAP_EXECUTION_INPUT_FORBIDDEN", not _text(environ, key))
         report.warnings.append(Issue("BOOTSTRAP_NOT_TRADING_READY", "QTS_DEPLOY_MODE"))
         return
-    execution_keys = ("QTS_S3_BUCKET", "QTS_S3_ACCESS_KEY", "QTS_S3_SECRET_KEY")
-    if _text(environ, "QTS_DEMO_STRATEGY_MANAGER") != "1":
+    execution_keys: tuple[str, ...] = ("QTS_S3_BUCKET", "QTS_S3_ACCESS_KEY", "QTS_S3_SECRET_KEY")
+    if environ.get("QTS_DEMO_STRATEGY_MANAGER") != "1":
         execution_keys = ("QTS_DEPLOYMENT_ID", *execution_keys)
     for key in execution_keys:
         value = _text(environ, key)
@@ -226,6 +231,8 @@ def evaluate(
     release_manifest: dict[str, Any] | None = None,
     host_evidence: bool = True,
 ) -> PreflightReport:
+    from trader.runtime.strategy_settings import manager_checks
+
     report = PreflightReport(host_evidence_evaluated=host_evidence)
     checked: list[str] = report.checked_keys
 
@@ -295,40 +302,14 @@ def evaluate(
     if symbols and instruments:
         missing = sorted(symbol for symbol in symbols if symbol not in instruments)
         require("QTS_INSTRUMENTS", "INSTRUMENT_SYMBOL_MISMATCH", not missing)
-    manager_setting = _text(environ, "QTS_DEMO_STRATEGY_MANAGER")
-    require(
-        "QTS_DEMO_STRATEGY_MANAGER",
-        "STRATEGY_MANAGER_SETTING_INVALID",
-        manager_setting in {"", "0", "1"},
-    )
-    manager_mode = manager_setting == "1"
-    strategy_module = _text(environ, "QTS_STRATEGY_MODULE")
-    try:
-        warmup = int(_text(environ, "QTS_STRATEGY_WARMUP_EVENTS") or "0")
-    except ValueError:
-        warmup = 0
-    if manager_mode:
-        require(
-            "QTS_STRATEGY_MODULE",
-            "STRATEGY_MODULE_INCOMPATIBLE",
-            not strategy_module,
-        )
-        require(
-            "QTS_STRATEGY_WARMUP_EVENTS",
-            "STRATEGY_WARMUP_INCOMPATIBLE",
-            warmup == 0,
-        )
-        require(
-            "QTS_SYMBOLS",
-            "STRATEGY_MANAGER_SYMBOLS_INVALID",
-            symbols == ["BTCUSDT"],
-        )
-        require(
-            "QTS_INSTRUMENTS",
-            "STRATEGY_MANAGER_INSTRUMENTS_INVALID",
-            instruments == {"BTCUSDT": ["BTC", "USDT"]},
-        )
-    elif not bootstrap:
+    for key, code, valid in manager_checks(environ):
+        require(key, code, valid)
+    if environ.get("QTS_DEMO_STRATEGY_MANAGER") != "1" and not bootstrap:
+        strategy_module = _text(environ, "QTS_STRATEGY_MODULE")
+        try:
+            warmup = int(_text(environ, "QTS_STRATEGY_WARMUP_EVENTS") or "0")
+        except ValueError:
+            warmup = 0
         require(
             "QTS_STRATEGY_MODULE",
             "STRATEGY_MODULE_MISSING",

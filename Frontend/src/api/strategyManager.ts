@@ -53,6 +53,8 @@ const itemSchema = z.object({
   last_error: z.string().nullable(),
   pending_command_id: identifier.nullable(),
   performance: performanceSchema,
+}).refine(item => item.book_id === 'book:' + item.strategy_id, {
+  path: ['book_id'], message: '策略与账簿身份不一致',
 })
 
 const snapshotSchema = z.object({

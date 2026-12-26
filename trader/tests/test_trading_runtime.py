@@ -153,6 +153,32 @@ async def test_second_execution_instance_is_blocked_until_the_lease_is_released(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("transition", ["active", "expired", "released"])
+async def test_same_owner_cannot_reuse_execution_lease(transition):
+    store = MemoryTradingStore()
+    scope = "trading:acct"
+    owner = "same-worker"
+    original = await store.acquire_lease(scope, owner)
+    assert original is not None
+    if transition == "active":
+        assert await store.acquire_lease(scope, owner) is None
+        assert await store.renew_lease(scope, owner, original)
+        return
+    if transition == "expired":
+        store.expire_lease(scope)
+    else:
+        await store.release_lease(scope, owner, original)
+    replacement = await store.acquire_lease(scope, owner)
+    assert replacement is not None and replacement > original
+    assert not await store.renew_lease(scope, owner, original)
+    with pytest.raises(NotReady, match="EXECUTION_INSTANCE_CONFLICT"):
+        async with store.transaction("acct", lease=(owner, original)):
+            pytest.fail("stale lease reached the account")
+    await store.release_lease(scope, owner, original)
+    assert await store.renew_lease(scope, owner, replacement)
+
+
+@pytest.mark.asyncio
 async def test_database_outage_makes_readiness_503_but_liveness_is_separate():
     store = MemoryTradingStore()
     rt = runtime(store, snap=snapshot())
@@ -451,3 +477,93 @@ async def test_runtime_cannot_send_for_account_outside_its_lease():
         assert rt.exchange.placed == []
     finally:
         await rt.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("block", "NEW_RISK_BLOCKED"),
+        ("stop", "MANAGED_STRATEGY_STOP_PENDING"),
+        ("mark", "MANAGED_STRATEGY_MARK_INVALID"),
+        ("lease", "EXECUTION_INSTANCE_CONFLICT"),
+        ("dr", "DR_EVIDENCE_MISSING"),
+        ("lease_after_cas", "EXECUTION_INSTANCE_CONFLICT"),
+        ("dr_after_cas", "DR_EVIDENCE_MISSING"),
+    ],
+)
+async def test_managed_place_rechecks_before_exchange_and_releases_unsent(
+    change, reason, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from trader.tests.test_strategy_management import assemble, intent, start_strategy
+    from trader.trading.strategy_management import ACCOUNT, enqueue
+
+    worker, manager, control = await assemble()
+    name = "ema_cross_btc"
+    try:
+        await start_strategy(manager, control, name)
+        state = await worker.store.read(ACCOUNT)
+        row = state.control["managed_strategies"][name]
+        order = command(
+            account_id=ACCOUNT,
+            book_id=row["book_id"],
+            deployment_id=row["deployment_id"],
+            order_type="MARKET",
+            qty=Decimal(row["order_qty"]),
+            price_at_ms=worker.clock(),
+            price_source="MARKET_REFERENCE_CLOSED_BAR",
+        )
+        mark_sending = worker.service._mark_sending
+
+        async def interrupt(*args, **kwargs):
+            if change.endswith("_after_cas"):
+                assert await mark_sending(*args, **kwargs)
+            if change == "block":
+                await control.control("block", ACCOUNT, "BLOCK_NEW_RISK")
+            elif change == "stop":
+                await enqueue(control, intent(name, "STOP", 3), actor="owner")
+            elif change == "mark":
+                async with worker.store.transaction(ACCOUNT) as current:
+                    current.reconciliation["marks"].clear()
+            elif change.startswith("lease"):
+                worker.store.expire_lease(worker.lease_scope)
+            else:
+                worker.dr_gate = lambda: SimpleNamespace(ready=False, reasons=[reason])
+            if change.endswith("_after_cas"):
+                return True
+            return await mark_sending(*args, **kwargs)
+
+        monkeypatch.setattr(worker.service, "_mark_sending", interrupt)
+        try:
+            await worker.place(order, actor=f"strategy:{order.deployment_id}")
+        except NotReady as exc:
+            assert str(exc) == reason
+        assert not worker.exchange.placed
+        current = await worker.store.read(ACCOUNT)
+        record = current.commands[order.command_id]
+        assert record.status == "FAILED" and record.error == reason
+        assert current.orders[record.cl_ord_id].status == "REJECTED"
+        assert not current.holds and not current.books[row["book_id"]].holds
+        assert current.events[-1]["event_type"] == "order.admission_failed"
+    finally:
+        await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_venue_uncertainty_after_send_is_not_a_local_refusal():
+    from trader.trading.models import ExchangeOrderResult, ExchangeOutcome
+
+    worker = runtime(snap=snapshot())
+    assert await start_runtime(worker)
+    try:
+        worker.exchange.place_outcome = ExchangeOrderResult(ExchangeOutcome.UNKNOWN)
+        receipt = await worker.place(command())
+        await worker.drain_commands()
+        state = await worker.store.read("acct")
+        assert receipt.status == "UNKNOWN" and len(worker.exchange.placed) == 1
+        assert receipt.cl_ord_id in state.holds
+        assert state.holds == state.books[TEST_BOOK].holds
+    finally:
+        await worker.stop()

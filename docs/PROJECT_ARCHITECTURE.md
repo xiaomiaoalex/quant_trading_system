@@ -1020,17 +1020,20 @@ flowchart TB
 
 ### 8.2.1 官方 Demo 的受控多策略管理器
 
-- `QTS_DEMO_STRATEGY_MANAGER=1` 只在官方 Spot Demo 拓扑启用，并同时注入 Control 与
-  Execution。它不与旧的 `QTS_STRATEGY_MODULE` 单插件启动路径混用；Demo overlay
-  固定 `binance_spot_demo`、`BTCUSDT` 和 `BTC/USDT` instrument，策略目录仅暴露已安装
-  且源码哈希可验证的受控策略。
+- `QTS_DEMO_STRATEGY_MANAGER` 默认关闭，官方 Spot Demo 可显式设为 `1`，同时注入 Control
+  与 Execution。部署预检与 Worker 共用 `manager_checks`，拒绝与旧单插件配置混用。
+  仅限 `binance_spot_demo`，只允许 BTCUSDT 下单。ETHUSDT、USDCUSDT 可用于覆盖对账和
+  估值，不扩大交易权限。策略目录仅暴露已安装且源码哈希可验证的受控策略。
 - `trader/runtime/strategy_manager.py` 是单 Execution owner 内的调度器；每个策略有
   独立 runner、`book:{strategy_id}`、deployment id、revision、owner/lease 和预热状态。
-  Control 只通过 `/v1/trading/strategies*` 持久化命令，Execution 才消费命令、读取已收盘
-  1m bar 并调用统一订单/风控/账本入口。
+  Control 只通过 `/v1/trading/strategies*` 持久化命令，Execution 才消费命令、读取请求前已收盘
+  的 1m bar 并调用统一订单/风控/账本入口。发单前在同一账户事务内检查有效租约、重验风险
+  并将 `QUEUED` 转为 `SENDING`；只对确定未发送的拒单释放两层预约，未知结果不得重投。
 - `LOAD`/`CONFIGURE`/`ALLOCATE`/`START`/`STOP` 逐策略幂等且受 revision 保护；启动前必须
   显式从 `UNALLOCATED` 划拨预算。`STOP` 只停止对应 runner，不自动撤单或平仓；运行时
-  owner、lease、code hash、book 或风控事实漂移会阻断该策略，不能 fail-open。
+  owner、lease、code hash、book 或风控事实漂移会阻断该策略，不能 fail-open。已授权的停止
+  绑定原部署和修订，由当前租约持有者执行。每次启动独立计算绩效，停止后仅用本部署的
+  成交账本按最后收盘价结算，不把后续划拨当成收益。
 
 ### 8.3 阶段 3 已实现：closed-bar 决策输入与资格链（2026-11-03）
 

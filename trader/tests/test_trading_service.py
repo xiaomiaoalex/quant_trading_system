@@ -12,6 +12,7 @@ from decimal import Decimal
 import pytest
 
 from trader.trading import books as book_ledger
+from trader.trading import core
 from trader.trading.models import (
     AccountState,
     CancelOrderCommand,
@@ -19,6 +20,7 @@ from trader.trading.models import (
     ExchangeOrderResult,
     ExchangeOutcome,
     Execution,
+    Hold,
     NotReady,
     OrderObservation,
     PlaceOrderCommand,
@@ -150,6 +152,28 @@ async def bootstrap(
     view = await service.recover(snapshot)
     await fund_book(service, book_id, dict(balances))
     return view
+
+
+async def partial_quote_buy(service):
+    await bootstrap(service)
+    receipt = await service.place(command(order_type="MARKET", settlement="QUOTE"))
+    fill = Execution(
+        "acct",
+        receipt.cl_ord_id,
+        "BTCUSDT",
+        "fill",
+        Decimal("1"),
+        Decimal("80"),
+        Decimal("0.08"),
+        "USDT",
+        1_000_001,
+    )
+    assert await service.record_execution(fill)
+    state = await service.store.read("acct")
+    order = state.orders[receipt.cl_ord_id]
+    assert order.status == "PARTIALLY_FILLED" and order.remaining_qty == 0
+    assert order.quote_budget - order.booked_quote == Decimal("20")
+    return fill
 
 
 @pytest.mark.asyncio
@@ -866,6 +890,23 @@ async def test_cancel_all_uses_the_same_cancel_entry_and_preserves_unknown_state
 
 
 @pytest.mark.asyncio
+async def test_cancel_all_captures_quote_buy_even_when_requested_base_is_covered():
+    exchange = FakeExchange()
+    exchange.cancel_outcome = ExchangeOrderResult(ExchangeOutcome.UNKNOWN, reason="timeout")
+    service = make_service(exchange, clock=Clock(1_000_001))
+    fill = await partial_quote_buy(service)
+
+    control = await service.control("cancel-all", "acct", "CANCEL_ALL", actor="owner")
+    child_id = f"cancel-all:{fill.cl_ord_id}"
+    assert exchange.cancelled == [(fill.cl_ord_id, child_id)]
+    assert control.status == "UNKNOWN"
+    parent = await service.command("acct", "cancel-all")
+    assert [child["command_id"] for child in parent["children"]] == [child_id]
+    state = await service.store.read("acct")
+    assert state.holds[fill.cl_ord_id] == state.books[TEST_BOOK].holds[fill.cl_ord_id]
+
+
+@pytest.mark.asyncio
 async def test_stale_valuation_blocks_new_risk():
     clock = Clock(1_000_000)
     service = make_service(clock=clock, policy=RiskPolicy(max_mark_age_ms=1000))
@@ -1059,6 +1100,77 @@ async def test_market_order_accepts_a_venue_fill_that_differs_from_the_requested
     view = await service.risk_view("acct")
     assert "FILL_OBSERVATION_MISMATCH" not in view.reasons
     assert "ORDER_OBSERVATION_CONFLICT" not in view.reasons
+
+
+@pytest.mark.asyncio
+async def test_recovery_does_not_reopen_a_filled_quote_buy_below_requested_base():
+    clock = Clock(1_000_001)
+    service = make_service(clock=clock)
+    await bootstrap(service)
+    receipt = await service.place(command(order_type="MARKET", settlement="QUOTE"))
+    cl_ord_id = receipt.cl_ord_id
+    fill = Execution(
+        "acct",
+        cl_ord_id,
+        "BTCUSDT",
+        "fill",
+        Decimal("0.9"),
+        Decimal("111.1"),
+        occurred_at_ms=clock.now,
+    )
+    assert await service.record_execution(fill)
+    await service.observe(OrderObservation("acct", cl_ord_id, "FILLED", fill.qty, "b-1", clock.now))
+    state = await service.store.read("acct")
+    order = state.orders[cl_ord_id]
+    assert order.status == "FILLED" and order.remaining_qty == Decimal("0.1")
+    assert order.observed_qty == order.booked_qty == fill.qty
+    assert order.booked_quote == Decimal("99.99")
+    assert cl_ord_id not in state.holds and cl_ord_id not in state.books[TEST_BOOK].holds
+
+    for generation in (2, 3):
+        clock.now += 1
+        view = await bootstrap(
+            service,
+            generation=generation,
+            checked=clock.now,
+            balances={"USDT": Decimal("900.01"), "BTC": fill.qty},
+            executions=[fill],
+        )
+        assert view.ready
+        state = await service.store.read("acct")
+        assert cl_ord_id not in state.holds
+        assert cl_ord_id not in state.books[TEST_BOOK].holds
+
+    sell = await service.place(command("sell", order_type="MARKET", side="SELL", qty=fill.qty))
+    assert sell.status == "CONFIRMED"
+
+
+@pytest.mark.asyncio
+async def test_recovery_restores_unspent_quote_on_account_and_strategy_book():
+    clock = Clock(1_000_001)
+    service = make_service(clock=clock)
+    fill = await partial_quote_buy(service)
+    cl_ord_id = fill.cl_ord_id
+    async with service.store.transaction("acct") as state:
+        core.release_order_hold(state, state.orders[cl_ord_id])
+
+    for generation in (2, 3):
+        clock.now += 1
+        view = await bootstrap(
+            service,
+            generation=generation,
+            checked=clock.now,
+            balances={"USDT": Decimal("919.92"), "BTC": fill.qty},
+            open_orders=[
+                OrderObservation("acct", cl_ord_id, "PARTIALLY_FILLED", fill.qty, "b-1", clock.now)
+            ],
+            executions=[fill],
+        )
+        assert view.ready
+        state = await service.store.read("acct")
+        assert state.orders[cl_ord_id].status == "PARTIALLY_FILLED"
+        expected = Hold("USDT", Decimal("20.02"))
+        assert state.holds[cl_ord_id] == state.books[TEST_BOOK].holds[cl_ord_id] == expected
 
 
 @pytest.mark.asyncio

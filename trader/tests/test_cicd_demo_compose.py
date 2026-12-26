@@ -100,33 +100,7 @@ def test_every_service_inheriting_the_demo_anchor_resets_build_literally():
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI not installed")
 def test_merged_config_is_isolated_and_never_builds():
-    env = dict(os.environ)
-    env["QTS_COMPOSE_PROJECT"] = PROJECT
-    # The release values come from the checked-in non-secret example file.
-    result = subprocess.run(
-        [
-            "docker",
-            "compose",
-            "-f",
-            "compose.yml",
-            "-f",
-            "deploy/compose.demo.yml",
-            "--env-file",
-            "deploy/demo.env.example",
-            "-p",
-            PROJECT,
-            "config",
-            "--format",
-            "json",
-        ],
-        cwd=str(ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert result.returncode == 0, result.stderr
-    config = json.loads(result.stdout)
+    config = _demo_config()
     assert config["name"] == PROJECT
     services = config["services"]
     execution = services["execution"]
@@ -156,6 +130,9 @@ def test_merged_config_is_isolated_and_never_builds():
     assert execution_env["QTS_INSTRUMENTS"] == '{"BTCUSDT":["BTC","USDT"]}'
     assert execution_env["QTS_STRATEGY_MODULE"] == ""
     assert execution_env["QTS_DEPLOYMENT_ID"] == ""
+    assert execution_env["QTS_STRATEGY_CONFIG"] == "{}"
+    assert execution_env["QTS_STRATEGY_WARMUP_EVENTS"] == "0"
+    assert execution_env["QTS_RECONCILE_INTERVAL_SECONDS"] == "20"
     assert "index.html" in " ".join(web["healthcheck"]["test"])
     assert control_env["QTS_ORIGIN"] == "http://127.0.0.1:18091"
     assert control_env["BINANCE_ENV"] == "demo"
@@ -173,6 +150,51 @@ def test_merged_config_is_isolated_and_never_builds():
     labels = services["control"]["labels"]
     assert labels["com.qts.environment"] == "demo"
     assert labels["com.qts.release.id"] == "REPLACE_WITH_RELEASE_ID"
+
+    settings = {
+        "QTS_DEMO_STRATEGY_MANAGER": "0",
+        "QTS_SYMBOLS": "BTCUSDT,ETHUSDT",
+        "QTS_INSTRUMENTS": '{"BTCUSDT":["BTC","USDT"],"ETHUSDT":["ETH","USDT"]}',
+        "QTS_STRATEGY_MODULE": "trader.strategies.ema_cross_btc",
+        "QTS_STRATEGY_WARMUP_EVENTS": "100",
+        "QTS_STRATEGY_CONFIG": '{"order_size":"0.0001"}',
+        "QTS_DEPLOYMENT_ID": "demo-review",
+    }
+    legacy = _demo_config(**settings)["services"]
+    assert legacy["control"]["environment"]["QTS_DEMO_STRATEGY_MANAGER"] == "0"
+    for key, value in settings.items():
+        assert legacy["execution"]["environment"][key] == value, key
+
+
+def _demo_config(**settings):
+    env = dict(os.environ)
+    env["QTS_COMPOSE_PROJECT"] = PROJECT
+    env.update(settings)
+    # The release values come from the checked-in non-secret example file.
+    result = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "-f",
+            "compose.yml",
+            "-f",
+            "deploy/compose.demo.yml",
+            "--env-file",
+            "deploy/demo.env.example",
+            "-p",
+            PROJECT,
+            "config",
+            "--format",
+            "json",
+        ],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
 
 
 def test_first_install_is_empty_only_and_seeds_before_publishing(monkeypatch):
@@ -384,6 +406,15 @@ def test_personal_workflow_keeps_public_repo_off_self_hosted_runners():
         assert "github.ref == 'refs/heads/main'" in job["if"]
     commands = [step.get("run", "") for step in jobs["deploy"]["steps"]]
     assert sum("--expected-ui-digest" in text for text in commands) == 2
+    settings = [
+        step["env"] for step in jobs["deploy"]["steps"] if "QTS_SYMBOLS" in step.get("env", {})
+    ]
+    assert settings
+    assert all(
+        env["QTS_DEMO_STRATEGY_MANAGER"]
+        == "${{ inputs.deploy_mode != 'bootstrap' && vars.QTS_DEMO_STRATEGY_MANAGER || '0' }}"
+        for env in settings
+    )
 
 
 def test_personal_pull_checks_only_the_current_main_commit_ref(monkeypatch):

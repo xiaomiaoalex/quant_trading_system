@@ -23,7 +23,7 @@
 | `QTS_ORIGIN` | `http://127.0.0.1:5173` | 允许的前端 Origin |
 | `QTS_WORKER_LEASE_SECONDS` | 30 | 研究 worker 租约 |
 | `QTS_WORKER_POLL_SECONDS` | 2 | 空队列轮询间隔 |
-| `QTS_STRATEGY_MODULE` | 空 | 可选已安装 `trader.strategies.*` 插件；空时只提供人工命令执行能力 |
+| `QTS_STRATEGY_MODULE` | 空 | 旧单插件入口；模块为空且未启用管理器时不自动运行策略 |
 | `QTS_DEMO_STRATEGY_MANAGER` | 0 | 官方 Spot Demo 管理器开关；设为 `1` 后由控制台管理每策略的加载、配置、划拨、启动和停止 |
 | `QTS_STRATEGY_CONFIG` | `{}` | 插件初始化配置 JSON |
 | `QTS_DEPLOYMENT_ID` | 空 | 启用策略时必填，稳定策略实例 ID |
@@ -98,11 +98,12 @@ $env:QTS_STRATEGY_WARMUP_EVENTS = "26"   # 至少覆盖最慢指标回看窗口
 
 ### 2.0.1 官方 Demo 管理策略模式
 
-`deploy/compose.demo.yml` 将 `QTS_DEMO_STRATEGY_MANAGER=1` 同时注入 Control 与
-Execution，并固定 `BTCUSDT` / `BTC,USDT` instrument；旧的
-`QTS_STRATEGY_MODULE`、`QTS_DEPLOYMENT_ID` 和 warmup 配置被清空，避免两套策略
-执行器并存。管理器只允许 `binance_spot_demo`、Demo Execution 当前 owner/lease
-和已安装目录中的 `ema_cross_btc`、`rsi_grid`、`dca_btc`。
+在 Demo 环境文件中显式设置 `QTS_DEMO_STRATEGY_MANAGER=1`，由 overlay 同时传给 Control 与
+Execution（默认关闭，bootstrap 禁用）。必须清空 `QTS_STRATEGY_MODULE`、`QTS_DEPLOYMENT_ID`，
+参数为空或 `{}`，预热下界为空或 `0`；不会自动覆盖冲突配置。限 `binance_spot_demo`、当前
+Demo Execution 租约及已安装的 `ema_cross_btc`、`rsi_grid`、`dca_btc`。
+下单仅限 BTCUSDT。按实际资产在 `QTS_SYMBOLS` 中另列 ETHUSDT、USDCUSDT 供对账估值，
+并在 `QTS_INSTRUMENTS` 中逐一给出对应资产对；其他资产无法覆盖时停止准入，不删减账户事实。
 
 控制台通过 `/v1/trading/strategies` 读取卡片事实，并向
 `/v1/trading/strategies/{strategy_id}/commands` 提交 `LOAD`、`CONFIGURE`、
@@ -110,11 +111,13 @@ Execution，并固定 `BTCUSDT` / `BTC,USDT` instrument；旧的
 `UNALLOCATED` 显式划拨资金，再启动。`STOP` 只停止该策略 runner，不自动撤单或平仓。
 管理器仍复用统一订单、账本、租约和风控入口；行情必须是已收盘 1m bar，预热完成前
 不产生订单。`START`/`STOP` 的受理 receipt 不是运行效果，须以同一命令状态、策略卡片、
-资金簿和订单/成交事实共同核对。
+资金簿和订单/成交事实共同核对。已确认的停止不代表挂单已结清；核对原部署迟到的成交和
+手续费。停止后按本部署最后的收盘价计入已入账成交，后续划拨不计入本次盈亏。
 
 新 `UnifiedStrategyRunner` 接受显式市场事件 ID，经相同账户风控/订单入口执行；
 不维护旧 Runner 的累计 committed exposure。重复已受理事件复用持久命令，
-策略数量保持原值，现货 SHORT/CLOSE_SHORT 与复杂条件意图明确拒绝。
+受管买入使用配置的单笔数量，卖出取单笔量与本簿扣费及预约后可用 BTC 的较小值，
+向下保留 5 位小数，不能借用其他簿的 BTC。现货 SHORT/CLOSE_SHORT 与复杂条件意图明确拒绝。
 插件每次进程启动都从空指标状态开始：前 `QTS_STRATEGY_WARMUP_EVENTS` 个观察只
 喂给插件并返回无信号，预热完成后才允许下单；该门禁不绕过账户恢复，重启后重新预热。
 
@@ -144,11 +147,13 @@ Execution，并固定 `BTCUSDT` / `BTC,USDT` instrument；旧的
    同一 Demo 账户。对账品种需覆盖所有非零资产的估值，策略仅订阅已核准的交易对。
    运行观察的有效期为 30 秒；短程测试可将周期对账间隔设为 20 秒，为网络延迟留余量。
    观察过期、租约无法确认或正在对账时，暂停新增风险，读取新事实，不能延长有效期冒充就绪。
-3. **分配预算**：通过 `POST /v1/trading/allocations` 显式划拨模拟资金至
-   `book:{strategy_id}`（旧单插件模式才使用模块路径作为 strategy id）。每次先查同一账户与资金簿，保存唯一命令 ID，等执行确认并核对
-   `/v1/trading/books`。准备仓位如有需要，单列人工部署 ID，不计为策略成交。
-4. **加载与运行**：按上面的启动配置固定模块、参数和部署 ID。核对 `status=current`、
-   `execution_environment=DEMO`、策略配置摘要、资金簿及预热状态；只等待自然信号。
+3. **加载与分配预算**：在策略页加载已核对的插件，指定单笔 BTC 数量及最大 USDT 敞口，
+   确认 `LOADED` 后通过该策略的 `ALLOCATE` 划拨模拟 USDT，核对 `/v1/trading/books`。
+   通用 `POST /v1/trading/allocations` 仅用于非受管簿。每个操作保存唯一命令 ID，
+   回执不明时只按原 ID 查询。旧单插件模式按启动配置固定模块、参数及部署 ID。
+4. **启动与观察**：确认无未决人工委托或预约，核对 `status=current`、
+   `execution_environment=DEMO`、代码哈希和资金簿。逐策略确认 `START`，
+   等待已收盘行情预热后核对 `RUNNING`；只等待自然信号。调整仓位前先停止并核清挂单。
    按 `price_reference_id` 回查收盘 K 线，核对命令来源、订单终态以及
    `GET /v1/executions?account_id=…&deployment_id=…`。按成交量、成交价和原币手续费复算，
    区分整个资金簿的权益变化与本次部署的成交贡献。估值不完整时不得报收益。

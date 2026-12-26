@@ -40,18 +40,18 @@ function cents(value: string) {
 }
 
 function termsError(terms: StrategyTerms, snapshot: StrategySnapshot) {
-  const usdt = /^\d+(?:\.\d{1,2})?$/
+  const usdt = /^\d{1,10}(?:\.\d{1,2})?$/
   if ('order_qty' in terms) {
-    if (!/^\d+(?:\.\d{1,5})?$/.test(terms.order_qty) || !/[1-9]/.test(terms.order_qty)) {
-      return '单笔数量必须大于 0，最多 5 位小数。'
+    if (!/^\d{1,10}(?:\.\d{1,5})?$/.test(terms.order_qty) || !/[1-9]/.test(terms.order_qty)) {
+      return '单笔数量必须大于 0，整数部分最多 10 位，最多 5 位小数。'
     }
     if (!usdt.test(terms.max_exposure_usdt) || !/[1-9]/.test(terms.max_exposure_usdt)) {
-      return '最大敞口必须大于 0，最多 2 位小数。'
+      return '最大敞口必须大于 0，整数部分最多 10 位，最多 2 位小数。'
     }
   }
   if (terms.action === 'ALLOCATE') {
     if (!usdt.test(terms.amount_usdt) || !/[1-9]/.test(terms.amount_usdt)) {
-      return '划拨金额必须大于 0，最多 2 位小数。'
+      return '划拨金额必须大于 0，整数部分最多 10 位，最多 2 位小数。'
     }
     if (cents(terms.amount_usdt) > cents(snapshot.unallocated_usdt)) return '未分配余额不足。'
   }

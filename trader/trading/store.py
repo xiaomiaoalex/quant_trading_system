@@ -79,9 +79,9 @@ class MemoryTradingStore:
 
     async def acquire_lease(self, scope, owner, lease_seconds=30):
         current = self._leases.get(scope)
-        if current is not None and current["owner"] != owner and not current["expired"]:
+        if current is not None and not current["expired"]:
             return None
-        token = 1 if current is None or current["owner"] != owner else current["token"]
+        token = 1 if current is None else current["token"] + 1
         self._leases[scope] = {"owner": owner, "token": token, "expired": False}
         return token
 
@@ -97,7 +97,7 @@ class MemoryTradingStore:
     async def release_lease(self, scope, owner, token):
         current = self._leases.get(scope)
         if current and current["owner"] == owner and current["token"] == token:
-            self._leases.pop(scope, None)
+            current["expired"] = True
 
     def expire_lease(self, scope):
         if scope in self._leases:

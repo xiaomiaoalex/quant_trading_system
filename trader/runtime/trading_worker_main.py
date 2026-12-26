@@ -23,6 +23,7 @@ from trader.adapters.broker.spot_execution_adapter import (
 )
 from trader.ops.dr_evidence import dr_gate_from_env
 from trader.runtime.credentials import CredentialBoundaryError, require_execution_credentials
+from trader.runtime.strategy_settings import manager_checks
 from trader.services.alerting import alert_monitor_from_env
 from trader.trading.models import NotReady
 from trader.trading.pg import create_pool
@@ -288,17 +289,23 @@ async def _market_loop(runtime, broker, instruments, interval, poll_seconds):
 
 async def managed_history(clock: VenueClock, broker, count: int) -> list:
     await clock.sync()
+    cutoff = clock()
     rows = await broker.get_klines("BTCUSDT", interval="1m", limit=count + 2)
     completed = []
-    now = clock()
     for row in sorted(rows, key=lambda value: int(value[0])):
         bar = _kline_observation("BTCUSDT", row, "1m")
-        if bar.available_at_ms <= now:
+        if bar.available_at_ms <= cutoff:
             completed.append(bar)
     return completed[-count:]
 
 
 async def run():
+    for key, code, valid in manager_checks(os.environ):
+        if not valid:
+            raise ValueError(f"{code}:{key}")
+    managed = os.getenv("QTS_DEMO_STRATEGY_MANAGER") == "1"
+    if managed and os.getenv("QTS_DEPLOYMENT_ROLE") != "DEMO":
+        raise ValueError("DEMO_STRATEGY_MANAGER_UNSAFE_TOPOLOGY")
     credentials = require_execution_credentials()
     api_key = credentials.api_key
     secret = credentials.secret_key
@@ -449,12 +456,12 @@ async def run():
             reconnect_callback=reconnect,
             reconcile_interval_seconds=float(os.getenv("QTS_RECONCILE_INTERVAL_SECONDS", "30")),
             private_session_factory=session_factory,
-            allowed_symbols=set(provider.symbols),
+            allowed_symbols={"BTCUSDT"} if managed else set(provider.symbols),
             strategy_plugin=plugin,
             instruments=instruments,
             deployment_id=os.getenv("QTS_DEPLOYMENT_ID", ""),
             strategy_id=module,
-            strategy_warmup_events=int(os.getenv("QTS_STRATEGY_WARMUP_EVENTS", "0")),
+            strategy_warmup_events=int(os.getenv("QTS_STRATEGY_WARMUP_EVENTS") or "0"),
             warmup_source=warmup_source if plugin is not None else None,
             strategy_config_identity=strategy_config_identity,
             execution_environment=str(os.getenv("BINANCE_ENV", "")).strip().lower() or None,
@@ -462,7 +469,7 @@ async def run():
             dr_gate=dr_gate_from_env(),
         )
         manager = None
-        if os.getenv("QTS_DEMO_STRATEGY_MANAGER") == "1":
+        if managed:
             from functools import partial
 
             from trader.runtime.strategy_manager import DemoStrategyManager

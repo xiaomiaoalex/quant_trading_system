@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useReducer } from 'react'
-import { onlineManager, useQuery } from '@tanstack/react-query'
+import { useCallback, useEffect, useMemo, useReducer } from 'react'
+import { onlineManager, useQuery, useQueryClient } from '@tanstack/react-query'
 import { formatAPIError } from '@/api/client'
 import { STRATEGY_ACCOUNT, strategyManagerAPI, type StrategySnapshot } from '@/api/strategyManager'
 import {
@@ -40,7 +40,7 @@ export function snapshotBlock(foundation: ConsoleFoundationView, snapshot: Strat
 
 export function riskBlocked({ health }: ConsoleFoundationView, snapshot: StrategySnapshot) {
   return !snapshot.ready || snapshot.reasons.length > 0
-    || Boolean(health && (!health.ready || health.status !== 'ok' || health.reasons.length))
+    || !health?.ready || health.status !== 'ok' || health.reasons.length > 0
 }
 
 export interface StrategySession {
@@ -52,18 +52,25 @@ export interface StrategySession {
 
 export function useStrategyManager(foundation: ConsoleFoundationView) {
   const execution = foundation.facts?.execution
+  const client = useQueryClient()
+  const queryKey = useMemo(() => [...strategyManagerKey, execution?.owner, execution?.lease_token],
+    [execution?.owner, execution?.lease_token])
   const query = useQuery({
-    queryKey: [...strategyManagerKey, execution?.owner, execution?.lease_token],
+    queryKey,
     queryFn: () => strategyManagerAPI.snapshot(),
     retry: false,
     refetchInterval: 5_000,
   })
   const { refetch, data: snapshot } = query
   const refresh = useCallback(async () => {
-    const latest = await refetch({ cancelRefetch: false, throwOnError: true })
+    const options = { cancelRefetch: false, throwOnError: true }
+    if (client.isFetching({ queryKey, exact: true })) await refetch(options)
+    const latest = await refetch(options)
     if (!latest.data || latest.isError) throw new Error('未读取到策略快照')
+    const blocked = snapshotBlock(foundation, latest.data)
+    if (blocked) throw new Error(blocked)
     return latest.data
-  }, [refetch])
+  }, [client, queryKey, refetch, foundation])
   const [, recheck] = useReducer((tick: number) => tick + 1, 0)
   const executionObservedAt = execution?.observed_at ? Date.parse(execution.observed_at) : Number.NaN
   const observedAt = [executionObservedAt, snapshot?.observed_at_ms ?? Number.NaN]

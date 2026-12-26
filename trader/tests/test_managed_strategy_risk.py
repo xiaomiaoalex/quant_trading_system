@@ -129,6 +129,29 @@ def test_order_must_match_the_running_strategy(state, changes):
             SpotRiskEngine().evaluate(state, replace(command, **changes), NOW)
 
 
+def test_extra_valuation_mark_does_not_grant_order_permission(state):
+    state.reconciliation["marks"]["ETHUSDT"] = {"price": "10000", "at_ms": NOW}
+    manual = replace(BUY, symbol="ETHUSDT", base_asset="ETH", book_id=OTHER)
+    with pytest.raises(RiskRejected, match="SYMBOL_NOT_IN_STRATEGY_SCOPE"):
+        SpotRiskEngine().evaluate(state, manual, NOW)
+
+
+def test_managed_sell_is_capped_by_its_own_net_btc_without_relaxing_buy_size(state):
+    book = state.books[BOOK]
+    book.balances["BTC"] = Decimal("0.009991")
+    state.balances["BTC"] = Decimal("1.009991")
+    engine = SpotRiskEngine()
+    net = Decimal("0.00999")
+    assert engine.evaluate(state, replace(SELL, qty=net), NOW).amount == net
+    for invalid in (SELL, replace(SELL, qty=net - Decimal("0.00001")), replace(BUY, qty=net)):
+        with pytest.raises(RiskRejected, match="MANAGED_STRATEGY_ORDER_MISMATCH"):
+            engine.evaluate(state, invalid, NOW)
+    book.holds["pending"] = Hold("BTC", net)
+    state.holds["pending"] = Hold("BTC", net)
+    with pytest.raises(RiskRejected, match="BOOK_INSUFFICIENT_AVAILABLE_BALANCE"):
+        engine.evaluate(state, SELL, NOW)
+
+
 @pytest.mark.parametrize(
     "changes",
     [
@@ -257,10 +280,7 @@ def test_mark_values_book_inventory_not_positions_and_never_traps_a_sell(state):
 def test_partial_fill_counts_only_unspent_quote_even_after_requested_base_is_covered(state):
     policy = RiskPolicy()
     engine = SpotRiskEngine(policy)
-    order = core.reserve_order(state, replace(BUY, command_id="first"), "first", policy, NOW)
-    fill = Execution(ACCOUNT, "first", "BTCUSDT", "fill", BUY.qty, Decimal("8000"))
-    core.book_execution(state, fill, policy)
-    assert order.remaining_qty == 0 and order.booked_quote == 80
+    order = _reserve_partial_quote_buy(state, policy)
     row = state.control["managed_strategies"]["alpha"]
     row["max_exposure_usdt"] = "320"
     assert engine.evaluate(state, BUY, NOW).asset == "USDT"
@@ -272,6 +292,37 @@ def test_partial_fill_counts_only_unspent_quote_even_after_requested_base_is_cov
         engine.evaluate(state, BUY, NOW)
     core.release_order_hold(state, order)
     assert engine.evaluate(state, BUY, NOW).asset == "USDT"
+
+
+def _reserve_partial_quote_buy(state, policy):
+    order = core.reserve_order(state, replace(BUY, command_id="first"), "first", policy, NOW)
+    fill = Execution(ACCOUNT, "first", "BTCUSDT", "fill", BUY.qty, Decimal("8000"))
+    core.book_execution(state, fill, policy)
+    assert order.remaining_qty == 0 and order.booked_quote == 80
+    return order
+
+
+@pytest.mark.parametrize(
+    "limit,reason",
+    [
+        ("max_gross_notional", "GROSS_EXPOSURE_LIMIT"),
+        ("max_symbol_notional", "SYMBOL_EXPOSURE_LIMIT"),
+    ],
+)
+def test_account_limits_count_unspent_quote_across_books(state, limit, reason):
+    order = _reserve_partial_quote_buy(state, RiskPolicy())
+    other = replace(BUY, book_id=OTHER, deployment_id="manual")
+    assert state.balances["BTC"] * BUY.price == 10200
+    at_cap = SpotRiskEngine(RiskPolicy(**{limit: Decimal("10320")}))
+    assert at_cap.evaluate(state, other, NOW) == Hold("USDT", Decimal("100.1"))
+    below_cap = SpotRiskEngine(RiskPolicy(**{limit: Decimal("10310")}))
+    with pytest.raises(RiskRejected, match=reason):
+        below_cap.evaluate(state, other, NOW)
+    core.release_order_hold(state, order)
+    with pytest.raises(RiskRejected, match=reason):
+        below_cap.evaluate(state, other, NOW)
+    advance_order_status(order, "CANCELLED")
+    assert below_cap.evaluate(state, other, NOW).asset == "USDT"
 
 
 def test_missing_holds_do_not_erase_another_live_orders_budget(state):

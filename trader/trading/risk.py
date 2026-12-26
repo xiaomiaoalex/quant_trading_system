@@ -4,7 +4,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
-from decimal import Decimal, DecimalException, Inexact, InvalidOperation, localcontext
+from decimal import ROUND_DOWN, Decimal, DecimalException, Inexact, InvalidOperation, localcontext
 from typing import Mapping
 
 from trader.trading import books as book_ledger
@@ -87,6 +87,14 @@ def _managed_amount(value: object, code: str = "MANAGED_STRATEGY_CONFIG_INVALID"
     return amount
 
 
+def managed_sell_quantity(book: BookLedger, configured: Decimal) -> Decimal:
+    available = book_ledger.book_available(book, "BTC")
+    quantity = min(available, configured).quantize(Decimal("0.00001"), rounding=ROUND_DOWN)
+    if quantity <= 0:
+        raise RiskRejected("BOOK_INSUFFICIENT_AVAILABLE_BALANCE")
+    return quantity
+
+
 def _managed_strategy_limit(state: AccountState, command: PlaceOrderCommand) -> Decimal | None:
     """Only a declared book opts into the additional Demo admission rules."""
     registry = state.control.get("managed_strategies", {})
@@ -128,6 +136,12 @@ def _managed_strategy_limit(state: AccountState, command: PlaceOrderCommand) -> 
         or row.get("lease_token") != str(runtime["token"])
     ):
         raise RiskRejected("MANAGED_STRATEGY_RUNTIME_MISMATCH")
+    quantity = _managed_amount(row.get("order_qty"))
+    if command.side == "SELL":
+        book = state.books.get(command.book_id)
+        if book is None:
+            raise RiskRejected("BOOK_NOT_FOUND")
+        quantity = managed_sell_quantity(book, quantity)
     if (
         command.deployment_id != deployment
         or (command.symbol, command.base_asset, command.quote_asset) != ("BTCUSDT", "BTC", "USDT")
@@ -135,7 +149,7 @@ def _managed_strategy_limit(state: AccountState, command: PlaceOrderCommand) -> 
         or command.settlement != SETTLEMENT_QUOTE
         or not isinstance(command.price, Decimal)
         or not isinstance(command.qty, Decimal)
-        or command.qty != _managed_amount(row.get("order_qty"))
+        or command.qty != quantity
     ):
         raise RiskRejected("MANAGED_STRATEGY_ORDER_MISMATCH")
     for record in state.commands.values():
@@ -233,6 +247,12 @@ class SpotRiskEngine:
         except TradingError as exc:
             raise RiskRejected(str(exc)) from None
         managed_limit = _managed_strategy_limit(state, command)
+        if (state.control.get("runtime") or {}).get("strategy_manager") and (
+            command.symbol,
+            command.base_asset,
+            command.quote_asset,
+        ) != ("BTCUSDT", "BTC", "USDT"):
+            raise RiskRejected("SYMBOL_NOT_IN_STRATEGY_SCOPE")
         if (
             not command.qty.is_finite()
             or not command.price.is_finite()
@@ -329,15 +349,41 @@ class SpotRiskEngine:
             qty != 0 and asset not in represented_assets for asset, qty in state.balances.items()
         ):
             raise NotReady("UNVALUED_ASSET")
-        for order_id, order in state.orders.items():
-            if order.command.side == "BUY" and order_id in state.holds:
-                exposure[order.command.symbol] = (
-                    exposure.get(order.command.symbol, Decimal(0))
-                    + order.remaining_qty * order.command.price
+        try:
+            with localcontext() as context:
+                context.traps[Inexact] = True
+                for order_id, order in state.orders.items():
+                    prior = order.command
+                    if prior.side != "BUY":
+                        continue
+                    if order.is_quote_settled_market_buy():
+                        book = state.books.get(book_ledger.execution_book_id(state, order))
+                        held = order_id in state.holds or (
+                            book is not None and order_id in book.holds
+                        )
+                        if not held and (order.status in TERMINAL or prior == command):
+                            continue
+                        budget = order.quote_budget
+                        spent = order.booked_quote
+                        if (
+                            not budget.is_finite()
+                            or budget <= 0
+                            or not isinstance(spent, Decimal)
+                            or not spent.is_finite()
+                            or not 0 <= spent <= budget
+                        ):
+                            raise RiskRejected("INVALID_ACCOUNT_AMOUNTS")
+                        pending = budget - spent
+                    elif order_id in state.holds:
+                        pending = order.remaining_qty * prior.price
+                    else:
+                        continue
+                    exposure[prior.symbol] = exposure.get(prior.symbol, Decimal(0)) + pending
+                exposure[command.symbol] = (
+                    exposure.get(command.symbol, Decimal(0)) + command.qty * command.price
                 )
-        exposure[command.symbol] = (
-            exposure.get(command.symbol, Decimal(0)) + command.qty * command.price
-        )
+        except DecimalException:
+            raise RiskRejected("INVALID_ACCOUNT_AMOUNTS") from None
         if (
             self.policy.max_symbol_notional is not None
             and exposure[command.symbol] > self.policy.max_symbol_notional

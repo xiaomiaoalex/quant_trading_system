@@ -356,7 +356,8 @@ def _identity_runtime(store: MemoryTradingStore, *, clock_ms: int, identity: dic
         snapshot_provider=_async_none_snapshot,
         clock=lambda: clock_ms,
     )
-    runtime.lease_token = 42
+    runtime.lease_token = asyncio.run(store.acquire_lease(runtime.lease_scope, runtime.owner))
+    assert runtime.lease_token is not None
     plugin = _PluginWithCache()
     runtime.strategy_runner = SimpleNamespace(
         plugin=plugin,

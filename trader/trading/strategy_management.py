@@ -20,8 +20,9 @@ from .models import (
     NotReady,
     TradingError,
 )
+from .risk import RiskRejected, _managed_mark
 from .strategy_catalog import list_installed_strategies
-from .strategy_performance import performance_view
+from .strategy_performance import performance_view, settled_performance
 
 if TYPE_CHECKING:
     from .risk import RiskPolicy
@@ -74,13 +75,44 @@ def managed_active(state: AccountState) -> bool:
 
 
 def mark_price(state: AccountState, now: int, policy: RiskPolicy) -> Decimal | None:
-    mark = state.reconciliation.get("marks", {}).get("BTCUSDT") or {}
     try:
-        price = Decimal(str(mark["price"]))
-        age = now - int(mark["at_ms"])
-    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return _managed_mark(state, now, policy.max_mark_age_ms)
+    except RiskRejected:
         return None
-    return price if price.is_finite() and price > 0 and 0 <= age <= policy.max_mark_age_ms else None
+
+
+def _unmanaged_orders_pending(state: AccountState) -> bool:
+    deployments = {
+        row["book_id"]: row["deployment_id"]
+        for name, row in state.control.get("managed_strategies", {}).items()
+        if name in catalog()
+        and row.get("deployment_id")
+        and row.get("book_id") == books.book_id_for(name)
+    }
+    managed = {
+        order.cl_ord_id: order.command.book_id
+        for order in state.orders.values()
+        if order.command.book_id in deployments
+        and order.command.deployment_id == deployments[order.command.book_id]
+    }
+    return (
+        any(
+            order.status not in TERMINAL and order.cl_ord_id not in managed
+            for order in state.orders.values()
+        )
+        or any(
+            record.kind == "PLACE"
+            and record.status in {"QUEUED", "SENDING", "UNKNOWN"}
+            and record.cl_ord_id not in managed
+            for record in state.commands.values()
+        )
+        or any(order_id not in managed for order_id in state.holds)
+        or any(
+            managed.get(order_id) != book_id
+            for book_id, book in state.books.items()
+            for order_id in book.holds
+        )
+    )
 
 
 def _positive(value: str, precision: int) -> None:
@@ -92,12 +124,22 @@ def _positive(value: str, precision: int) -> None:
         raise TradingError("INVALID_STRATEGY_SIZE")
 
 
-def validate_intent(state: AccountState, data: dict, now: int) -> None:
+def validate_intent(state: AccountState, data: dict, now: int, *, consuming: bool = False) -> None:
     runtime = state.control.get("runtime") or {}
     strategy_id = data["strategy_id"]
     action = data["action"]
     if state.account_id != ACCOUNT or data["account_id"] != ACCOUNT:
         raise TradingError("EXECUTION_ACCOUNT_MISMATCH")
+    row = state.control.get("managed_strategies", {}).get(strategy_id, {})
+    if data["expected_revision"] != row.get("revision", 0):
+        raise Conflict("STRATEGY_REVISION_CHANGED")
+    if consuming and action == "STOP":
+        target = data.get("target_deployment_id")
+        if not target or target != row.get("deployment_id"):
+            raise Conflict("STRATEGY_DEPLOYMENT_CHANGED")
+        if row.get("status") not in ACTIVE:
+            raise Conflict("STRATEGY_INVALID_TRANSITION")
+        return
     if (
         runtime.get("execution_environment") != "demo"
         or runtime.get("deployment_role") != "DEMO"
@@ -112,14 +154,13 @@ def validate_intent(state: AccountState, data: dict, now: int) -> None:
         raise NotReady("STRATEGY_EXECUTION_NOT_CURRENT")
     if strategy_id not in catalog() or action not in _TRANSITIONS:
         raise TradingError("STRATEGY_NOT_ALLOWED")
-    row = state.control.get("managed_strategies", {}).get(strategy_id, {})
-    if data["expected_revision"] != row.get("revision", 0):
-        raise Conflict("STRATEGY_REVISION_CHANGED")
     if row.get("status", "NOT_LOADED") not in _TRANSITIONS[action]:
         raise Conflict("STRATEGY_INVALID_TRANSITION")
     if data["code_hash"] != catalog()[strategy_id]["code_hash"]:
         raise Conflict("STRATEGY_CODE_CHANGED")
     if action == "STOP":
+        if not row.get("deployment_id"):
+            raise Conflict("STRATEGY_DEPLOYMENT_CHANGED")
         return
     if runtime.get("ready") is not True or runtime.get("reasons"):
         raise NotReady("STRATEGY_RUNTIME_BLOCKED")
@@ -134,8 +175,11 @@ def validate_intent(state: AccountState, data: dict, now: int) -> None:
         _positive(data.get("max_exposure_usdt"), 2)
     if action == "ALLOCATE":
         _positive(data.get("amount_usdt"), 2)
-    if action == "START" and row["code_hash"] != data["code_hash"]:
-        raise Conflict("STRATEGY_RECONFIGURE_REQUIRED")
+    if action == "START":
+        if row["code_hash"] != data["code_hash"]:
+            raise Conflict("STRATEGY_RECONFIGURE_REQUIRED")
+        if _unmanaged_orders_pending(state):
+            raise Conflict("STRATEGY_UNMANAGED_ORDERS_PENDING")
 
 
 async def enqueue(service: TradingService, data: dict, *, actor: str) -> CommandReceipt:
@@ -143,7 +187,10 @@ async def enqueue(service: TradingService, data: dict, *, actor: str) -> Command
         raise TradingError("STRATEGY_CONTROL_REQUIRED")
     digest = hashlib.sha256(json.dumps([actor, data], sort_keys=True).encode()).hexdigest()
     command_id = data["command_id"]
-    async with service.store.transaction(ACCOUNT) as state:
+    token = data["lease_token"]
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", token) or int(token) > 2**63 - 1:
+        raise NotReady("STRATEGY_EXECUTION_NOT_CURRENT")
+    async with service.store.transaction(ACCOUNT, lease=(data["owner"], int(token))) as state:
         previous = state.commands.get(command_id)
         if previous:
             if previous.kind != "STRATEGY" or previous.payload_hash != digest:
@@ -160,6 +207,9 @@ async def enqueue(service: TradingService, data: dict, *, actor: str) -> Command
             "requested_at_ms": now,
             "manager_id": state.control["runtime"]["strategy_manager"],
         }
+        if data["action"] == "STOP":
+            target = state.control["managed_strategies"][data["strategy_id"]]
+            intent["target_deployment_id"] = target["deployment_id"]
         record = CommandRecord(
             command_id=command_id,
             cl_ord_id="",
@@ -192,6 +242,26 @@ def strategy_view(state: AccountState, now: int, policy: RiskPolicy) -> dict:
             and order.command.deployment_id == deployment
             and order.command.book_id == book_id
         }
+        fills = {
+            key
+            for key, item in state.executions.items()
+            if item["cl_ord_id"] in orders and item.get("applied", True) is True
+        }
+        performance = row.get("performance")
+        if performance and fills and row.get("stopped_at_ms") is not None:
+            entries = [
+                entry
+                for entry in state.ledger
+                if entry.get("book_id") == book_id
+                and entry.get("cl_ord_id") in orders
+                and entry.get("execution_key") in fills
+            ]
+            performance = settled_performance(
+                performance, at_ms=row["stopped_at_ms"], entries=entries
+            )
+        error = row.get("last_error")
+        if not error and mark is None and row.get("status") in {"STARTING", "RUNNING"}:
+            error = "STRATEGY_MARK_UNAVAILABLE"
         items.append(
             {
                 **{key: entry[key] for key in ("strategy_id", "name", "version", "code_hash")},
@@ -212,11 +282,11 @@ def strategy_view(state: AccountState, now: int, policy: RiskPolicy) -> dict:
                 "bars": row.get("bars", 0),
                 "signals": row.get("signals", 0),
                 "orders": len(orders),
-                "fills": sum(item["cl_ord_id"] in orders for item in state.executions.values()),
+                "fills": len(fills),
                 "last_signal": row.get("last_signal"),
-                "last_error": row.get("last_error"),
+                "last_error": error,
                 "pending_command_id": pending(state, strategy_id),
-                "performance": performance_view(row.get("performance")),
+                "performance": performance_view(performance),
             }
         )
     return {

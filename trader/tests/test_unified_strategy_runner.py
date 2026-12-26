@@ -264,6 +264,74 @@ async def test_only_real_fill_creates_sellable_inventory_and_base_fees_reduce_it
 
 
 @pytest.mark.asyncio
+async def test_managed_ema_sells_only_net_inventory_after_quote_fill_and_base_fee():
+    from trader.runtime.trading_worker_main import _kline_observation
+    from trader.tests.test_strategy_management import assemble, start_strategy
+    from trader.trading.models import OrderObservation
+    from trader.trading.strategy_management import ACCOUNT, strategy_view
+
+    worker, manager, control = await assemble()
+    try:
+        name = "ema_cross_btc"
+        await start_strategy(manager, control, name)
+
+        async def close_bar(price, balances=None, executions=()):
+            worker.clock.now += 60_000
+            now = worker.clock()
+            opening = now // 60_000 * 60_000 - 60_000
+            current = snapshot(
+                ACCOUNT, generation=now, checked=now, balances=balances, executions=executions
+            )
+            current.marks["BTCUSDT"]["price"] = price
+            assert (await worker.service.recover(current)).ready
+            await worker._publish_runtime_state()
+
+            async def closed(count):
+                assert count == 1
+                bar = [opening, price, price, price, price, "1", opening + 59_999]
+                return [_kline_observation("BTCUSDT", bar, "1m")]
+
+            manager.history = closed
+            await manager.tick()
+            await manager.tick()
+
+        await close_bar("101")
+        assert len(worker.exchange.placed) == 1
+        buy, order_id = worker.exchange.placed[0]
+        assert buy.side == "BUY" and buy.qty == Decimal("0.1")
+        fill = Execution(
+            ACCOUNT,
+            order_id,
+            buy.symbol,
+            "ema-net",
+            Decimal("0.099"),
+            Decimal("102"),
+            Decimal("0.000099"),
+            "BTC",
+            worker.clock(),
+        )
+        assert await worker.service.record_execution(fill)
+        await worker.service.observe(
+            OrderObservation(ACCOUNT, order_id, "FILLED", fill.qty, "b-1", worker.clock())
+        )
+        balances = {"BTC": fill.qty - fill.fee, "USDT": Decimal("1000") - fill.qty * fill.price}
+        await close_bar("98", balances, [fill])
+        assert len(worker.exchange.placed) == 2
+        sell, sell_id = worker.exchange.placed[1]
+        assert sell.side == "SELL" and sell.qty == Decimal("0.09890")
+        assert sell.book_id == buy.book_id and sell.deployment_id == buy.deployment_id
+        state = await worker.store.read(ACCOUNT)
+        book = state.books[sell.book_id]
+        assert state.holds[sell_id] == book.holds[sell_id]
+        assert book.balances["BTC"] - book.holds[sell_id].amount == Decimal("0.000001")
+        items = strategy_view(state, worker.clock(), worker.policy)["items"]
+        item = next(row for row in items if row["strategy_id"] == name)
+        assert (item["bars"], item["signals"], item["orders"], item["fills"]) == (2, 2, 2, 1)
+    finally:
+        await worker.stop()
+
+
+@pytest.mark.asyncio
 async def test_warmup_observations_feed_the_plugin_without_trading():
     rt = runtime(snap=snapshot())
     await start_runtime(rt)

@@ -83,11 +83,9 @@ class DemoStrategyManager:
     ) -> None:
         service = self.runtime.service
         data = record.request
-        validate_intent(state, data, now)
+        validate_intent(state, data, now, consuming=True)
         action = data["action"]
         name = data["strategy_id"]
-        if state.control["runtime"]["strategy_manager"] != self.instance:
-            raise NotReady("STRATEGY_MANAGER_REPLACED")
         if action != "STOP":
             if (
                 data["manager_id"] != self.instance
@@ -187,6 +185,16 @@ class DemoStrategyManager:
             current = state.commands[record.command_id]
             if current.status != "QUEUED":
                 return
+            published = state.control.get("runtime") or {}
+            if (
+                published.get("strategy_manager") != self.instance
+                or published.get("owner") != self.runtime.owner
+                or published.get("token") != self.runtime.lease_token
+                or published.get("execution_environment") != "demo"
+                or published.get("deployment_role") != "DEMO"
+                or published.get("strategy")
+            ):
+                raise NotReady("STRATEGY_MANAGER_REPLACED")
             now = self.runtime.clock()
             try:
                 if failure:
@@ -216,8 +224,9 @@ class DemoStrategyManager:
         elif runner:
             await runner.plugin.shutdown()
         if current.status == "CONFIRMED" and action == "STOP":
-            old = self.runners.pop(name, None)
-            if old:
+            old = self.runners.get(name)
+            if old and old.deployment_id == current.request["target_deployment_id"]:
+                self.runners.pop(name)
                 await old.plugin.shutdown()
 
     async def _block(self, name: str, deployment: str, reason: str) -> None:
@@ -260,8 +269,13 @@ class DemoStrategyManager:
         warming = row["status"] == "STARTING"
         required = max(1, runner.warmup_events) if warming else 1
         window = await asyncio.wait_for(self.history(required), timeout=10)
-        now = runtime.clock()
-        expected = now // MINUTE * MINUTE
+        expected = runtime.clock() // MINUTE * MINUTE
+        if now // MINUTE * MINUTE != expected:
+            return
+        if not warming and expected != row["last_bar_ms"] + MINUTE:
+            raise TradingError("STRATEGY_BAR_GAP")
+        if not warming and window and window[-1].available_at_ms == row["last_bar_ms"]:
+            return
         if len(window) != required or any(
             bar.symbol != "BTCUSDT"
             or bar.kline_interval != "1m"
@@ -270,6 +284,22 @@ class DemoStrategyManager:
         ):
             raise TradingError("STRATEGY_BAR_GAP")
         bar = window[-1]
+        await runtime.require_ownership(ACCOUNT)
+        await runtime.require_trading_ready()
+        state = await runtime.store.read(ACCOUNT)
+        current = state.control["managed_strategies"][name]
+        now = runtime.clock()
+        if (
+            current["deployment_id"] != deployment
+            or current["revision"] != row["revision"]
+            or current["status"] != row["status"]
+            or current["last_bar_ms"] != row["last_bar_ms"]
+            or pending(state, name)
+            or mark_price(state, now, runtime.policy) is None
+            or runtime.service._reasons(state, now)
+        ):
+            return
+        error = None
         if warming:
 
             async def source():
@@ -278,17 +308,20 @@ class DemoStrategyManager:
             runner.warmup_source = source
             if not await runner.prepare_warmup():
                 raise TradingError("STRATEGY_WARMUP_FAILED")
-        elif expected != row["last_bar_ms"] + MINUTE:
-            raise TradingError("STRATEGY_BAR_GAP")
-        await runtime.require_ownership(ACCOUNT)
-        await runtime.require_trading_ready()
+        else:
+            try:
+                receipt = await runner.on_market_data(bar, event_id=bar.metadata["event_id"])
+                if receipt and receipt.status in {"FAILED", "UNKNOWN"}:
+                    error = "ORDER_" + receipt.status
+            except RiskRejected as exc:
+                error = str(exc)
         async with self._transaction() as state:
             current = state.control["managed_strategies"][name]
             if (
                 current["deployment_id"] != deployment
+                or current["revision"] != row["revision"]
                 or current["status"] != row["status"]
-                or pending(state, name)
-                or runtime.service._reasons(state, runtime.clock())
+                or current["last_bar_ms"] != row["last_bar_ms"]
             ):
                 return
             book = state.books[current["book_id"]]
@@ -306,6 +339,7 @@ class DemoStrategyManager:
                 warmup_remaining=runner.warmup_remaining,
             )
             if warming:
+                current["performance"]["opening_btc"] = str(book.balances.get("BTC", 0))
                 runtime.service._emit(
                     state,
                     "strategy.running",
@@ -316,19 +350,9 @@ class DemoStrategyManager:
                     notify=False,
                 )
                 return
-        error = None
-        try:
-            receipt = await runner.on_market_data(bar, event_id=bar.metadata["event_id"])
-            if receipt and receipt.status in {"FAILED", "UNKNOWN"}:
-                error = "ORDER_" + receipt.status
-        except RiskRejected as exc:
-            error = str(exc)
-        async with self._transaction() as state:
-            current = state.control["managed_strategies"][name]
-            if current["deployment_id"] != deployment:
-                return
             current["bars"] += 1
-            current["last_error"] = error
+            if error or runner.last_signal:
+                current["last_error"] = error
             if runner.last_signal:
                 current["signals"] += 1
                 current["last_signal"] = runner.last_signal
@@ -351,11 +375,21 @@ class DemoStrategyManager:
             for name, row in state.control.get("managed_strategies", {}).items():
                 if row["status"] not in {"STARTING", "RUNNING"}:
                     continue
+                runner = self.runners.get(name)
+                before = runner.instrument_warmup if runner else None
                 try:
                     await self._advance(name, row)
                 except NotReady:
+                    consumed = runner is not None and runner.instrument_warmup != before
+                    if consumed and runner:
+                        self.runners.pop(name)
+                        await runner.plugin.shutdown()
                     if not runtime.lease_token:
                         raise
+                    if consumed:
+                        await self._block(
+                            name, row["deployment_id"], "STRATEGY_DECISION_INCOMPLETE"
+                        )
                 except Exception as exc:
                     reason = str(exc) if isinstance(exc, TradingError) else "STRATEGY_FEED_FAILED"
                     await self._block(name, row["deployment_id"], reason)

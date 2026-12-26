@@ -141,6 +141,10 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(_canonical(value).encode()).hexdigest()
 
 
+class PlaceNotSent(NotReady):
+    """The execution boundary refused a PLACE before calling the venue adapter."""
+
+
 class TradingService:
     def __init__(
         self,
@@ -150,6 +154,7 @@ class TradingService:
         clock: Callable[[], int] | None = None,
         defer_send: bool = False,
         order_prefix: str = "qts-",
+        placement_gate: Callable[[str], Awaitable[tuple[str, int]]] | None = None,
     ):
         self.store = store
         self.exchange = exchange
@@ -158,6 +163,7 @@ class TradingService:
         self.clock = clock or (lambda: 0)
         self.defer_send = defer_send
         self.order_prefix = order_prefix
+        self.placement_gate = placement_gate
 
     # ------------------------------------------------------------------ commands
     async def place(self, command: PlaceOrderCommand, actor: str = "system") -> CommandReceipt:
@@ -227,8 +233,7 @@ class TradingService:
         ):
             return await self._current_receipt(command.account_id, command.command_id)
 
-        result = await self.exchange.place_order(command, cl_ord_id)
-        await self._apply_place_result(command.account_id, command.command_id, result)
+        await self._send_place(command, cl_ord_id)
         return await self._current_receipt(command.account_id, command.command_id)
 
     async def allocate(
@@ -408,9 +413,9 @@ class TradingService:
                     actor=actor,
                 )
                 active = [
-                    o.cl_ord_id
-                    for o in state.orders.values()
-                    if o.status not in TERMINAL and o.remaining_qty > 0
+                    order.cl_ord_id
+                    for order in state.orders.values()
+                    if order.status not in TERMINAL
                 ]
                 state.control.setdefault("requests", {})[command_id] = {
                     "action": action,
@@ -551,8 +556,6 @@ class TradingService:
                     continue
                 if unknown_pending:
                     continue
-                if not await self._admit_queued_place(account_id, record.command_id):
-                    continue
             if not await self._mark_sending(
                 account_id,
                 record.command_id,
@@ -563,8 +566,7 @@ class TradingService:
             if order is None:
                 raise Conflict("QUEUED_ORDER_MISSING")
             if record.kind == "PLACE":
-                result = await self.exchange.place_order(order.command, order.cl_ord_id)
-                await self._apply_place_result(account_id, record.command_id, result)
+                await self._send_place(order.command, order.cl_ord_id)
                 receipt = await self._current_receipt(account_id, record.command_id)
                 if receipt.status == "UNKNOWN":
                     # The send is uncertain: no further new risk may follow.
@@ -578,7 +580,50 @@ class TradingService:
             receipts.append(await self._current_receipt(account_id, record.command_id))
         return receipts
 
-    async def _admit_queued_place(self, account_id: str, command_id: str) -> bool:
+    async def _send_place(self, command: PlaceOrderCommand, cl_ord_id: str) -> None:
+        try:
+            result = await self.exchange.place_order(command, cl_ord_id)
+        except PlaceNotSent as exc:
+            await self._refuse_unsent(command.account_id, command.command_id, "SENDING", str(exc))
+            raise
+        await self._apply_place_result(command.account_id, command.command_id, result)
+
+    async def _refuse_unsent(
+        self, account_id: str, command_id: str, expected: str, reason: str
+    ) -> None:
+        async with self.store.transaction(account_id) as state:
+            record = state.commands.get(command_id)
+            if record is None or record.kind != "PLACE" or record.status != expected:
+                return
+            self._fail_admission(state, record, reason)
+
+    def _fail_admission(self, state: AccountState, record: CommandRecord, reason: str) -> None:
+        order = state.orders[record.cl_ord_id]
+        if (
+            order.status != "PENDING_ACCEPTANCE"
+            or order.broker_order_id
+            or order.booked_qty
+            or order.observed_qty
+        ):
+            raise Conflict("UNSENT_ORDER_HAS_VENUE_EVIDENCE")
+        record.status = "FAILED"
+        record.error = reason
+        advance_order_status(order, "REJECTED")
+        self._release_remaining_hold(state, order)
+        self._emit(
+            state,
+            "order.admission_failed",
+            order.cl_ord_id,
+            record.command_id,
+            {"reason": reason},
+            self.clock(),
+            source="execution",
+        )
+        self._refresh_status(state)
+
+    async def _admit_queued_place(
+        self, account_id: str, command_id: str, *, sending: bool = False
+    ) -> bool:
         """Re-check a durable PLACE against the execution owner's policy.
 
         The Control process already reserved at acceptance, but it may use a
@@ -587,17 +632,30 @@ class TradingService:
         rule with this order's own holds temporarily removed, so a queued order
         can never bypass a stricter execution-side limit.
         """
-        now = self.clock()
-        async with self.store.transaction(account_id) as state:
+        lease = await self.placement_gate(account_id) if sending and self.placement_gate else None
+        async with self.store.transaction(account_id, lease=lease) as state:
+            now = self.clock()
             self._migrate_books(state)
             record = state.commands.get(command_id)
             if record is None or record.kind != "PLACE" or record.status != "QUEUED":
+                return False
+            if self._pending_unknown_commands(state):
                 return False
             order = state.orders.get(record.cl_ord_id)
             if order is None:
                 record.status = "FAILED"
                 record.error = "QUEUED_ORDER_MISSING"
                 self._refresh_status(state)
+                return False
+            managed = any(
+                row["book_id"] == order.command.book_id
+                for row in state.control.get("managed_strategies", {}).values()
+            )
+            if not managed and managed_active(state):
+                self._fail_admission(state, record, "MANAGED_STRATEGY_ACTIVE")
+                return False
+            if sending and managed and record.actor != f"strategy:{order.command.deployment_id}":
+                self._fail_admission(state, record, "MANAGED_BOOK_RESERVED")
                 return False
             account_hold = state.holds.pop(order.cl_ord_id, None)
             book = state.books.get(order.command.book_id)
@@ -611,32 +669,17 @@ class TradingService:
 
             try:
                 hold = SpotRiskEngine(self.policy).evaluate(state, order.command, now)
-            except NotReady:
+            except NotReady as exc:
+                if managed:
+                    self._fail_admission(state, record, str(exc))
+                    return False
                 # A transient account state (freshness, recovery, unknown send)
                 # keeps the command durable for the next drain.
                 restore()
                 self._refresh_status(state)
                 return False
             except RiskRejected as exc:
-                record.status = "FAILED"
-                record.error = str(exc)
-                try:
-                    advance_order_status(order, "REJECTED")
-                except Conflict:
-                    pass
-                # The order never reached the venue; make it terminal and
-                # release both reservation layers so it cannot linger as an
-                # unknown active order on the next reconciliation.
-                self._release_remaining_hold(state, order)
-                self._emit(
-                    state,
-                    "order.admission_failed",
-                    order.cl_ord_id,
-                    command_id,
-                    {"reason": str(exc)},
-                    now,
-                )
-                self._refresh_status(state)
+                self._fail_admission(state, record, str(exc))
                 return False
             except TradingError:
                 # A book inconsistency must block, not silently send or drop.
@@ -646,6 +689,8 @@ class TradingService:
             state.holds[order.cl_ord_id] = hold
             if book is not None:
                 book.holds[order.cl_ord_id] = Hold(hold.asset, hold.amount)
+            if sending:
+                record.status = "SENDING"
             self._refresh_status(state)
             return True
 
@@ -1435,30 +1480,19 @@ class TradingService:
         command's send is uncertain, even if that happened after the caller
         read the account.
         """
+        if require_no_unknown:
+            try:
+                return await self._admit_queued_place(account_id, command_id, sending=True)
+            except NotReady as exc:
+                await self._refuse_unsent(account_id, command_id, "QUEUED", str(exc))
+                raise
         async with self.store.transaction(account_id) as state:
             self._migrate_books(state)
             record = state.commands.get(command_id)
             if record is None or record.status != "QUEUED":
                 return False
-            if require_no_unknown and self._pending_unknown_commands(state):
+            if record.kind == "PLACE":
                 return False
-            if record.kind == "PLACE" and state.control.get("managed_strategies"):
-                order = state.orders[record.cl_ord_id]
-                for name, row in state.control["managed_strategies"].items():
-                    if row["book_id"] == order.command.book_id and (
-                        row["status"] != "RUNNING"
-                        or order.command.deployment_id != row["deployment_id"]
-                        or row["manager_id"]
-                        != state.control.get("runtime", {}).get("strategy_manager")
-                        or any(
-                            item.kind == "STRATEGY"
-                            and item.status == "QUEUED"
-                            and item.request["strategy_id"] == name
-                            and item.request["action"] == "STOP"
-                            for item in state.commands.values()
-                        )
-                    ):
-                        return False
             record.status = "SENDING"
             return True
 
@@ -1723,7 +1757,13 @@ class TradingService:
             completes = (order.booked_qty == order.command.qty and not quote_settled) or (
                 quote_settled and order.booked_quote >= order.quote_budget
             )
-            if completes:
+            settled = (
+                quote_settled
+                and order.status == "FILLED"
+                and order.booked_qty > 0
+                and order.booked_qty >= order.observed_qty
+            )
+            if completes or settled:
                 # A quote-settled MARKET BUY is not complete just because the
                 # requested base quantity was covered; it completes when its
                 # quote budget is exhausted or a terminal venue observation
@@ -2145,11 +2185,7 @@ class TradingService:
 
         if snapshot.complete:
             for order in state.orders.values():
-                if (
-                    order.status not in TERMINAL
-                    and order.remaining_qty > 0
-                    and order.cl_ord_id not in open_ids
-                ):
+                if order.status not in TERMINAL and order.cl_ord_id not in open_ids:
                     record = next(
                         (
                             value
@@ -2424,20 +2460,59 @@ class TradingService:
         """
         blocked = False
         for cl_ord_id, order in state.orders.items():
-            if cl_ord_id in state.holds:
+            if order.status in NON_EXPOSURE_TERMINAL:
                 continue
-            if order.status in NON_EXPOSURE_TERMINAL or order.remaining_qty <= 0:
+            quote_buy = order.is_quote_settled_market_buy()
+            if (
+                quote_buy
+                and order.status == "FILLED"
+                and order.booked_qty > 0
+                and order.booked_qty >= order.observed_qty
+            ):
+                continue
+            if not quote_buy and order.remaining_qty <= 0:
+                continue
+            book_id = book_ledger.execution_book_id(state, order)
+            book = state.books.get(book_id)
+            if cl_ord_id in state.holds:
+                if (
+                    quote_buy
+                    and book_id != book_ledger.UNALLOCATED
+                    and (book is None or book.holds.get(cl_ord_id) != state.holds[cl_ord_id])
+                ):
+                    blocked = True
+                    self._add_unresolved(
+                        state, "ORDER_HOLD_UNRECONSTRUCTED", {"cl_ord_id": cl_ord_id}
+                    )
                 continue
             price = order.command.price
             asset = order.command.base_asset
             amount = order.remaining_qty
-            if order.command.side == "BUY":
+            if quote_buy:
+                asset = order.command.quote_asset
+                fees = sum(
+                    (
+                        Decimal(fill["fee"])
+                        for fill in state.executions.values()
+                        if fill["cl_ord_id"] == cl_ord_id
+                        and fill.get("applied", True)
+                        and fill["fee_asset"] == asset
+                    ),
+                    Decimal(0),
+                )
+                amount = (
+                    order.quote_budget
+                    - order.booked_quote
+                    + max(Decimal(0), order.quote_budget * self.policy.fee_rate - fees)
+                )
+            elif order.command.side == "BUY":
                 asset = order.command.quote_asset
                 amount = amount * price * (Decimal(1) + self.policy.fee_rate)
             if (
                 (order.command.side == "BUY" and (not price.is_finite() or price <= 0))
                 or not amount.is_finite()
                 or amount <= 0
+                or (quote_buy and book is not None and cl_ord_id in book.holds)
             ):
                 blocked = True
                 self._add_unresolved(
@@ -2447,6 +2522,8 @@ class TradingService:
                 )
                 continue
             state.holds[cl_ord_id] = Hold(asset, amount)
+            if quote_buy and book_id != book_ledger.UNALLOCATED:
+                book_ledger.reserve_book_hold(state, book_id, cl_ord_id, state.holds[cl_ord_id])
         # An adopted order has no strategy book, so the layer that reports a
         # spendable balance must show the same reservation.
         book_ledger.mirror_account_holds(state)

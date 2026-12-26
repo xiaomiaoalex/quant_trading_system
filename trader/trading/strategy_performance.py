@@ -30,6 +30,19 @@ def _annualized_ratio(moments: dict[str, str], count: int) -> str | None:
     return decimal_text(Decimal(moments["mean"]) * (_MINUTES_PER_YEAR / variance).sqrt())
 
 
+def _record_equity(state: dict, at_ms: int, equity: Decimal) -> None:
+    peak = max(Decimal(state["peak_equity"]), equity)
+    if peak > 0:
+        drawdown = (peak - equity) / peak
+        state["max_drawdown"] = decimal_text(max(Decimal(state["max_drawdown"] or 0), drawdown))
+    state["peak_equity"] = decimal_text(peak)
+    point = {"at_ms": at_ms, "equity": decimal_text(equity)}
+    if state["curve"][-1]["at_ms"] == at_ms:
+        state["curve"][-1] = point
+    else:
+        state["curve"] = (state["curve"] + [point])[-_CURVE_LIMIT:]
+
+
 def update_performance(
     previous: dict | None, *, at_ms: int, equity: Decimal, benchmark: Decimal
 ) -> dict:
@@ -42,8 +55,8 @@ def update_performance(
         raise ValueError("Expected a finite positive benchmark price")
 
     with localcontext(_CONTEXT):
-        point = {"at_ms": at_ms, "equity": decimal_text(equity)}
         if not previous:
+            point = {"at_ms": at_ms, "equity": decimal_text(equity)}
             return {
                 "initial_equity": point["equity"],
                 "initial_benchmark": decimal_text(benchmark),
@@ -71,13 +84,34 @@ def update_performance(
             _observe(state["returns"], change, state["samples"])
             _observe(state["active_returns"], change - passive, state["samples"])
 
-        peak = max(Decimal(state["peak_equity"]), equity)
-        if peak > 0:
-            drawdown = (peak - equity) / peak
-            state["max_drawdown"] = decimal_text(max(Decimal(state["max_drawdown"] or 0), drawdown))
-        state["peak_equity"] = decimal_text(peak)
+        _record_equity(state, at_ms, equity)
         state["benchmark"] = decimal_text(benchmark)
-        state["curve"] = (state["curve"] + [point])[-_CURVE_LIMIT:]
+        return state
+
+
+def settled_performance(previous: dict, *, at_ms: int, entries: list[dict]) -> dict | None:
+    """Mark only this deployment's booked legs at its last close, without a new return sample."""
+    if "opening_btc" not in previous or not entries:
+        return previous
+    with localcontext(_CONTEXT):
+        price = Decimal(previous["benchmark"])
+        equity = Decimal(previous["initial_equity"]) + Decimal(previous["opening_btc"]) * (
+            price - Decimal(previous["initial_benchmark"])
+        )
+        last = previous["curve"][-1]
+        latest = last["at_ms"]
+        for entry in entries:
+            if entry["asset"] not in {"BTC", "USDT"}:
+                return None
+            delta = Decimal(entry["delta"])
+            equity += delta * price if entry["asset"] == "BTC" else delta
+            latest = max(latest, entry["occurred_at_ms"])
+        if not equity.is_finite() or equity < 0:
+            return None
+        if latest == last["at_ms"] and equity == Decimal(last["equity"]):
+            return previous
+        state = deepcopy(previous)
+        _record_equity(state, max(at_ms, latest), equity)
         return state
 
 

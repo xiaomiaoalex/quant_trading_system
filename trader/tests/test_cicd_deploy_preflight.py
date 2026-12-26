@@ -379,6 +379,7 @@ def test_bootstrap_keeps_dr_enabled_but_never_assembles_execution(evidence_files
         ("QTS_DR_REQUIRED", "0"),
         ("QTS_PREVIOUS_IMAGE_DIGEST", PREVIOUS_DIGEST),
         ("QTS_STRATEGY_MODULE", "trader.strategies.momentum"),
+        ("QTS_DEMO_STRATEGY_MANAGER", "1"),
         ("BINANCE_API_KEY_FILE_PATH", "/keys"),
         ("QTS_PASSWORD_HASH", "not-scrypt"),
         ("QTS_DEMO_UI_IMAGE", env["QTS_RELEASE_IMAGE"]),
@@ -394,6 +395,43 @@ def test_bootstrap_keeps_dr_enabled_but_never_assembles_execution(evidence_files
     assert not evaluate(env, release_manifest=_release_manifest(), host_evidence=False).ok
     manifest["startup_smoke_summary"]["web_ok"] = False
     assert not evaluate(env, release_manifest=manifest, host_evidence=False).ok
+
+
+@pytest.mark.parametrize("mode", ["activate", "upgrade"])
+def test_protected_manager_requires_exact_standalone_configuration(mode, evidence_files):
+    env, manifest = _console_release(evidence_files, mode)
+    env.update(
+        QTS_DEMO_STRATEGY_MANAGER="1",
+        QTS_SYMBOLS="BTCUSDT",
+        QTS_INSTRUMENTS='{"BTCUSDT":["BTC","USDT"]}',
+        QTS_STRATEGY_MODULE="",
+        QTS_STRATEGY_CONFIG="{}",
+        QTS_DEPLOYMENT_ID="",
+        QTS_STRATEGY_WARMUP_EVENTS="0",
+    )
+    dry = evaluate(env, release_manifest=manifest, host_evidence=False)
+    assert dry.ok, dry.errors
+    assert not evaluate(env, release_manifest=manifest, host_evidence=True).ok
+    covered = env | {
+        "QTS_SYMBOLS": "BTCUSDT,ETHUSDT,USDCUSDT",
+        "QTS_INSTRUMENTS": '{"BTCUSDT":["BTC","USDT"],"ETHUSDT":["ETH","USDT"],"USDCUSDT":["USDC","USDT"]}',
+    }
+    assert evaluate(covered, release_manifest=manifest, host_evidence=False).ok
+    for key, value in (
+        ("QTS_DEPLOYMENT_ID", "old-plugin"),
+        ("QTS_STRATEGY_MODULE", "trader.strategies.ema_cross_btc"),
+        ("QTS_STRATEGY_CONFIG", '{"order_size":"1"}'),
+        ("QTS_STRATEGY_WARMUP_EVENTS", "not-a-count"),
+        ("QTS_DEMO_STRATEGY_MANAGER", " 1"),
+        ("QTS_SYMBOLS", "BTCUSDT,ETHUSDT"),
+        ("QTS_SYMBOLS", "BTCUSDT,BTCUSDT"),
+        ("QTS_INSTRUMENTS", '{"BTCUSDT":["BTC","BUSD"]}'),
+        ("BINANCE_API_KEY_FILE_PATH", ""),
+        ("QTS_BACKUP_OFF_HOST_ATTESTED", ""),
+        ("QTS_S3_SECRET_KEY", ""),
+    ):
+        failed = evaluate(env | {key: value}, release_manifest=manifest, host_evidence=False)
+        assert not failed.ok, key
 
 
 @pytest.mark.parametrize("mode", ["activate", "upgrade"])
@@ -603,6 +641,25 @@ def test_demo_infrastructure_requires_environment_keys_only(demo_infrastructure)
                 item["name"] = SECRET_MARKER
     report = run("ENVIRONMENT_VARIABLES_MISSING", "ENVIRONMENT_SECRETS_MISSING")
     assert report["missing"] == expected
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_demo_infrastructure_accepts_only_complete_strategy_inputs(demo_infrastructure, managed):
+    responses, run = demo_infrastructure
+    manager = {"QTS_DEMO_STRATEGY_MANAGER"}
+    legacy = {
+        "QTS_DEMO_DEPLOYMENT_ID",
+        "QTS_DEMO_STRATEGY_MODULE",
+        "QTS_DEMO_STRATEGY_WARMUP_EVENTS",
+    }
+    page = responses["/environments/demo/variables"]
+    excluded = legacy if managed else manager
+    variables = [item for item in page["variables"] if item["name"] not in excluded]
+    page.update(_demo_page("variables", *variables))
+    assert run()["missing"]["variables"] == []
+    absent = "QTS_DEMO_STRATEGY_MANAGER" if managed else "QTS_DEMO_DEPLOYMENT_ID"
+    page.update(_demo_page("variables", *(item for item in variables if item["name"] != absent)))
+    run("ENVIRONMENT_VARIABLES_MISSING")
 
 
 @pytest.mark.parametrize(
