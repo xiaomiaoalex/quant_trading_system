@@ -2753,6 +2753,8 @@ FeatureStore 严格模式（`FeatureStore(strict=True)`）：
   在事务内校验，失败即整体回滚。
 - 同一订单的账户层 `state.holds[cl_ord_id]` 与 book 层 `books[book_id].holds[cl_ord_id]` 在同一事务内创建、
   按成交比例释放、在撤单/拒绝/终态时一起释放；任一层失败都回滚整个账户事务。
+  对 `QUEUED` 下单，发送前和恢复时均须核对两层预约。缺层、资产或金额不一致时保留原证据，
+  记录 `ORDER_HOLD_UNRECONSTRUCTED` 并阻断发单，不得用风控重算的预约掩盖缺失。
 - 归属不明的成交/订单不猜测策略：事实按 `UNALLOCATED` 记账以保持守恒，同时持久化
   `BOOK_ATTRIBUTION_UNKNOWN` 未决项并阻断新增风险；只有带逐单证据的 `RESOLVE` 才能解除。
 - 报价结算的市价买入按累计报价支出记账：超出 `qty * price` 的成交被拒
@@ -2819,6 +2821,8 @@ Binance 字段 `clientOrderId`、`orderId`、`executedQty` 只能在 `trader/ada
 | `POST` | `/v1/trading/orders/{cl_ord_id}/cancel` | 撤单；`202 + CommandReceipt` |
 | `POST` | `/v1/trading/control` | 控制命令：`BLOCK_NEW_RISK` / `RESUME_NEW_RISK` / `CANCEL_ALL` / `RECONNECT` / `RESOLVE` |
 | `POST` | `/v1/trading/allocations` | 显式 book 划拨命令（`ALLOCATE`）；`202 + CommandReceipt` |
+| `GET` | `/v1/trading/strategies` | 官方 Spot Demo 管理器的已安装策略、运行、资金与绩效快照 |
+| `POST` | `/v1/trading/strategies/{strategy_id}/commands` | 逐策略提交 `LOAD` / `CONFIGURE` / `ALLOCATE` / `START` / `STOP`；`202 + CommandReceipt` |
 | `GET` | `/v1/trading/books?account_id=` | 逐 book 余额、持仓、预约、可用预算、权益与估值完整性 |
 | `GET` | `/v1/commands?account_id=&limit=&offset=` | 最近持久命令列表（account 隔离、稳定排序、显式 `has_more`） |
 | `GET` | `/v1/commands/{command_id}?account_id=` | 查询命令持久状态、时间、原因、关联与子命令 |
@@ -2867,10 +2871,42 @@ Binance 字段 `clientOrderId`、`orderId`、`executedQty` 只能在 `trader/ada
 - `ALLOCATE` 与 `RESOLVE` 都是持久命令：控制面只做结构检查并落 `QUEUED`，执行面在账户事务中校验余额/证据后应用。
   划拨不改变账户总额，未划拨资产始终保留在 `UNALLOCATED`。
 
+#### 13.5.1 官方 Spot Demo 策略命令
+
+- 两个端点仅接受已认证的控制台 owner，限 `binance_spot_demo`、当前 DEMO Execution
+  和显式启用的管理器；写入还需 Origin / CSRF 校验。请求中的 `owner` 是执行实例，不是操作者。
+  快照含 `account_id`、`owner`、`lease_token`、`observed_at_ms`、`ready`、`reasons`、
+  `mark_price`、`unallocated_usdt` 和 `items[]`；策略、资金簿、部署分别用
+  `strategy_id`、`book_id=book:{strategy_id}`、`deployment_id` 标识。
+- 请求必须包含 `command_id`（`strategy-ui-` 加 1–100 位字母、数字、下划线或连字符）、
+  `account_id`、`owner`、`lease_token`（正整数十进制字符串）、`code_hash`（64 位小写 hex）、
+  `expected_revision`（非负整数）和 `action`。不接受模块路径或额外参数。
+  命令按账户、ID 幂等，换操作者或参数冲突。同一策略一次只允许一个待处理命令。
+- `NOT_LOADED` 可 `LOAD`；`LOADED` / `STOPPED` 可 `CONFIGURE`、`ALLOCATE` 或 `START`。
+  加载、调整须同时给 `order_qty`（BTC）和 `max_exposure_usdt`；划拨只给 `amount_usdt`，
+  从 `UNALLOCATED` 单向转入专属簿。以上均为正十进制字符串，整数最多 10 位，BTC 小数最多
+  5 位，USDT 最多 2 位。通用划拨接口拒绝受管簿（`MANAGED_BOOK_RESERVED`）。
+- 入队时检查当前租约与 30 秒内的运行观察。除 `STOP` 外，执行时还需原管理器、有效时限、
+  风控与 DR 就绪。启动前校验资金、标记价、代码版本和未决人工订单。运行时禁止人工新增委托。
+  `STARTING` / `RUNNING` / `BLOCKED` 可 `STOP`；已授权的停止绑定目标部署与修订，
+  可由新租约持有者完成，不因心跳变旧失效，不能作用于替代部署。停止不撤单、不平仓。
+- `202` 仅为受理。按原 ID 查询 `GET /v1/commands/{command_id}?account_id=binance_spot_demo`
+  （`kind=STRATEGY`），并复核卡片状态、订单和账簿；超时或未知不得换 ID 补投。
+- `items[].performance` 每次启动以预热完成时的本簿权益为基准。按 1m 收盘价计算
+  `equity`、`pnl`（USDT）、`total_return`、`max_drawdown`、`benchmark_return`（小数比率）。
+  `curve` 最多保留最近 60 点。仅相邻且间隔恰为一分钟的有效收益计入 `samples`；
+  `sharpe` 采用零无风险利率，`information_ratio` 采用相对 BTCUSDT 买入持有的主动收益。
+  两者按 365 × 1440 分钟年化，各自至少需要 30 个有效间隔及正样本方差，否则为 `null`。
+  停止后按最后收盘价纳入该部署已入账的迟到成交和手续费，不纳入后续划拨，不新增收益样本。
+
 ### 13.6 运行拓扑
 
 - Control API 进程：认证、命令查询、下单/撤单请求、研究管理和 SSE。
 - Trading Runtime 进程：唯一账户执行实例；PostgreSQL `trading_runtime_leases` 租约防止双启动；启动顺序为存储 → 账本/风控/OMS → Adapter → 恢复对账 → 交易就绪 → 策略。
+  有效租约只能凭原 owner 和 token 续租，同名实例不能重复获取。重新获取使用新的数据库完整事务 ID，
+  不复用已释放或过期的 token；策略入队、消费、运行观察发布和发单准入在账户事务内校验租约。
+  后台接管与显式启动串行；同一实例已持有租约时再次调用 `start()` 只复核当前就绪性，
+  不重复创建服务、申请新租约、对账或重放队列。
 - Research Worker 进程：`research.backtest_jobs` 租约 + fencing token；失败全量重跑；旧租约不得发布结果。
 - 进程间只通过 PostgreSQL 表协调，不引入消息中间件。
 
@@ -3270,7 +3306,9 @@ warmup_source=None, on_block=None)`
 - `risk.risk_policy_from_env()` 从 `QTS_RISK_POLICY_JSON` 读取 `RiskPolicy` 字段，
   `QTS_FEE_RATE` 提供费率；未知字段/非法值拒绝。Control 与 Execution 都使用该显式配置；
   Execution 在 `resume_queued` 发送 QUEUED PLACE 前用自身 policy 复检（临时移除该订单自身预约）：
-  `RiskRejected` 标记命令 FAILED、订单 REJECTED 且释放两层预约；`NotReady` 保持 QUEUED 等待重试。
+  `RiskRejected` 标记命令 FAILED、订单 REJECTED 且释放两层预约。策略决策若在复检时
+  `NotReady` 则拒绝本次未发送订单；非受管委托的临时风控未就绪保留 QUEUED。
+  最后发送边界确认未发生交易所 IO 的准入失败才可拒绝并解冻；不确定的发送结果保留预约并查证。
   旧 `RiskService` 不再参与新栈准入判断。
 
 **验收证据**
@@ -3706,9 +3744,10 @@ SSH 隧道模式下客户端可连接 `127.0.0.1` 转发端点，但证据必须
 | `QTS_PREVIOUS_IMAGE_DIGEST` | 回滚目标 digest；用于 rollback evidence 校验 |
 | `QTS_POSTGRES_IMAGE` / `QTS_ALERT_IMAGE` | 必填；postgres/python 运行镜像的 digest pin |
 | `BINANCE_ENV` | overlay 硬编码为 `demo`；env 文件不能改成 testnet/production |
-| `QTS_ACCOUNT_ID` / `QTS_SYMBOLS` / `QTS_INSTRUMENTS` | Demo 专用账户与下单 allowlist；symbol 必须全部有 instrument 映射 |
+| `QTS_ACCOUNT_ID` / `QTS_SYMBOLS` / `QTS_INSTRUMENTS` | Demo 专用账户与对账范围；管理器模式必须有 BTCUSDT，可另含 ETHUSDT、USDCUSDT 供估值，映射必须逐一精确匹配；只允许 BTCUSDT 下单 |
 | `QTS_AUTH_REQUIRED` / `QTS_USERNAME` | Control API 必须启用会话鉴权；`QTS_AUTH_REQUIRED` 必须为 `1`，否则预检返回 `AUTH_REQUIRED_NOT_ENABLED` |
-| `QTS_STRATEGY_MODULE` / `QTS_STRATEGY_WARMUP_EVENTS` | 策略模块与预热下界；warmup 必须 >0 |
+| `QTS_DEMO_STRATEGY_MANAGER` | 默认 `0`；仅 `1` 在 Control 与 Execution 共同启用 Demo 管理器，bootstrap 禁用 |
+| `QTS_STRATEGY_MODULE` / `QTS_DEPLOYMENT_ID` / `QTS_STRATEGY_CONFIG` / `QTS_STRATEGY_WARMUP_EVENTS` | 旧单插件配置；管理器模式下模块和部署 ID 必须为空，参数为空或 `{}`，预热下界为空或 `0` |
 | `QTS_EXTERNAL_ALERT_WEBHOOK_URL` | 外部告警 ack 路径；必须 https 且不是集群内 alert-sink |
 | `QTS_DR_REQUIRED` / `QTS_DR_EVIDENCE_PATH` / `QTS_BACKUP_RPO_SECONDS` / `QTS_BACKUP_OFF_HOST_ATTESTED` | DR gate 输入；RPO ≤300s，证据由 `trader.ops.dr_evidence` 校验 |
 | `QTS_SCHEMA_VERSION` / `QTS_SCHEMA_COMPAT_EVIDENCE_PATH` / `QTS_ROLLBACK_COMPAT_EVIDENCE_PATH` | expand-only 迁移与旧 digest 回滚兼容证据；不可逆或不兼容时拒绝自动回滚 |
@@ -3730,6 +3769,10 @@ release_digest, errors:[{code,key}], warnings, checked_keys, host_evidence_evalu
 `ALERT_SIGNING_SECRET_MISSING`、`AUTH_REQUIRED_NOT_ENABLED`、`CONTROL_PASSWORD_HASH_MISSING`、
 `ACCOUNT_ID_MISSING`、`ACCOUNT_ID_NOT_DEDICATED`、`SYMBOLS_MISSING`、`INSTRUMENTS_MISSING`、
 `INSTRUMENT_SYMBOL_MISMATCH`、`STRATEGY_MODULE_MISSING`、`STRATEGY_WARMUP_MISSING`、
+`STRATEGY_MANAGER_SETTING_INVALID`、`STRATEGY_MANAGER_ACCOUNT_INVALID`、
+`STRATEGY_MODULE_INCOMPATIBLE`、`STRATEGY_CONFIG_INCOMPATIBLE`、`STRATEGY_DEPLOYMENT_INCOMPATIBLE`、
+`STRATEGY_WARMUP_INCOMPATIBLE`、`STRATEGY_MANAGER_SYMBOLS_INVALID`、
+`STRATEGY_MANAGER_INSTRUMENTS_INVALID`、
 `EXTERNAL_ALERT_MISSING`、`EXTERNAL_ALERT_HEARTBEAT_MISSING`、`DR_REQUIRED_NOT_ENABLED`、`DR_EVIDENCE_PATH_MISSING`、
 `BACKUP_RPO_EXCEEDED`、`OFF_HOST_BACKUP_NOT_ATTESTED`、`RELEASE_ID_MISSING`、
 `RELEASE_COMMIT_INVALID`、`RELEASE_IMAGE_DIGEST_MISSING`、`RELEASE_IMAGE_DIGEST_MISMATCH`、
@@ -3949,6 +3992,7 @@ Demo secrets 只注入到需要它们的步骤（E2E/观察/预检/部署），p
 | `execution.config.strategy_config_sha256` | `string \| null` | Execution 从自身装配计算的安全摘要 |
 | `execution.config.risk_policy_sha256` | `string \| null` | Execution 从自身有效 `RiskPolicy` 计算的安全摘要 |
 | `execution.strategy` | object \| null | 部署、策略、book、版本、交易对、预热与就绪身份 |
+| `execution.strategy_manager` / `execution.managed_active` | boolean | 前者标识执行端管理器，后者表示有待执行 START 或 STARTING / RUNNING / BLOCKED 策略；均不代表交易就绪 |
 | `control_admission` | object | 明确标记为 `CONTROL_LOCAL_CONFIG`，不得冒充 Execution 配置 |
 | `release` | object | 非秘密发布身份，仅来自服务端可信配置 |
 

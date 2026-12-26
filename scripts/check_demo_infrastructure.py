@@ -20,6 +20,7 @@ REQUIRED_VARIABLES = {
     "QTS_DEMO_ACCOUNT_ID",
     "QTS_DEMO_SYMBOLS",
     "QTS_DEMO_INSTRUMENTS",
+    "QTS_DEMO_STRATEGY_MANAGER",
     "QTS_DEMO_STRATEGY_MODULE",
     "QTS_DEMO_STRATEGY_WARMUP_EVENTS",
     "QTS_DEMO_DR_EVIDENCE_PATH",
@@ -32,6 +33,11 @@ REQUIRED_VARIABLES = {
     "QTS_DEMO_ROLLBACK_COMPAT_EVIDENCE_PATH",
     "QTS_DEMO_API_KEY_FILE",
     "QTS_DEMO_SECRET_KEY_FILE",
+}
+LEGACY_STRATEGY_VARIABLES = {
+    "QTS_DEMO_DEPLOYMENT_ID",
+    "QTS_DEMO_STRATEGY_MODULE",
+    "QTS_DEMO_STRATEGY_WARMUP_EVENTS",
 }
 REQUIRED_SECRETS = {
     "DEMO_POSTGRES_PASSWORD",
@@ -220,6 +226,11 @@ def evaluate(repository: str, *, personal_pull: bool = False) -> dict:
     for collection, required in (("variables", REQUIRED_VARIABLES), ("secrets", REQUIRED_SECRETS)):
         try:
             names = _names(_items(f"{demo}/{collection}", collection))
+            if collection == "variables":
+                if "QTS_DEMO_STRATEGY_MANAGER" in names:
+                    required = required - LEGACY_STRATEGY_VARIABLES
+                else:
+                    required = required - {"QTS_DEMO_STRATEGY_MANAGER"}
             missing[collection] = sorted(required - names)
             if missing[collection]:
                 errors.append(f"ENVIRONMENT_{collection.upper()}_MISSING")

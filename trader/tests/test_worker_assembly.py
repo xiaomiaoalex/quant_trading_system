@@ -67,6 +67,40 @@ def test_strategy_instruments_must_be_inside_the_coverage_symbols():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "value", "reason"),
+    [
+        ("QTS_STRATEGY_MODULE", "trader.strategies.dca_btc", "STRATEGY_MODULE_INCOMPATIBLE"),
+        ("QTS_STRATEGY_WARMUP_EVENTS", "bad", "STRATEGY_WARMUP_INCOMPATIBLE"),
+        ("QTS_DEPLOYMENT_ID", "legacy", "STRATEGY_DEPLOYMENT_INCOMPATIBLE"),
+        ("QTS_DEPLOYMENT_ROLE", "LIVE", "DEMO_STRATEGY_MANAGER_UNSAFE_TOPOLOGY"),
+        ("QTS_ACCOUNT_ID", "other", "STRATEGY_MANAGER_ACCOUNT_INVALID"),
+        ("BINANCE_ENV", "testnet", "BINANCE_ENV_NOT_DEMO"),
+    ],
+)
+async def test_invalid_manager_fails_before_credentials_or_plugin(monkeypatch, key, value, reason):
+    from trader.runtime import trading_worker_main as worker
+
+    for setting, default in {
+        "QTS_DEMO_STRATEGY_MANAGER": "1",
+        "QTS_DEPLOYMENT_ROLE": "DEMO",
+        "BINANCE_ENV": "demo",
+        "QTS_ACCOUNT_ID": "binance_spot_demo",
+        "QTS_SYMBOLS": "BTCUSDT",
+        "QTS_INSTRUMENTS": '{"BTCUSDT":["BTC","USDT"]}',
+        "QTS_STRATEGY_MODULE": "",
+        "QTS_STRATEGY_CONFIG": "{}",
+        "QTS_DEPLOYMENT_ID": "",
+        "QTS_STRATEGY_WARMUP_EVENTS": "0",
+    }.items():
+        monkeypatch.setenv(setting, default)
+    monkeypatch.setenv(key, value)
+    monkeypatch.setattr(worker, "require_execution_credentials", lambda: pytest.fail("credentials"))
+    with pytest.raises(ValueError, match=reason):
+        await worker.run()
+
+
+@pytest.mark.asyncio
 async def test_worker_without_private_session_stays_explicitly_blocked():
     rt = build()
     try:

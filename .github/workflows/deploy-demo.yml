@@ -155,6 +155,7 @@ jobs:
           QTS_ACCOUNT_ID: ${{ vars.QTS_DEMO_ACCOUNT_ID }}
           QTS_SYMBOLS: ${{ vars.QTS_DEMO_SYMBOLS }}
           QTS_INSTRUMENTS: ${{ vars.QTS_DEMO_INSTRUMENTS }}
+          QTS_DEMO_STRATEGY_MANAGER: ${{ inputs.deploy_mode != 'bootstrap' && vars.QTS_DEMO_STRATEGY_MANAGER || '0' }}
           QTS_DEPLOYMENT_ID: ${{ inputs.deploy_mode != 'bootstrap' && vars.QTS_DEMO_DEPLOYMENT_ID || '' }}
           QTS_STRATEGY_MODULE: ${{ inputs.deploy_mode != 'bootstrap' && vars.QTS_DEMO_STRATEGY_MODULE || '' }}
           QTS_STRATEGY_WARMUP_EVENTS: ${{ inputs.deploy_mode != 'bootstrap' && vars.QTS_DEMO_STRATEGY_WARMUP_EVENTS || '' }}

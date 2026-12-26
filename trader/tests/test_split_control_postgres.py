@@ -1,6 +1,7 @@
 """Real PostgreSQL coordination of separately assembled API and execution roles."""
 
 import asyncio
+from decimal import Decimal
 from functools import partial
 from types import SimpleNamespace
 
@@ -13,10 +14,96 @@ from trader.runtime.control_main import (
     RemoteTradingReadiness,
     read_execution_lease,
 )
+from trader.tests.test_strategy_management import apply, assemble, intent, load
 from trader.tests.test_trading_postgres import pg_store
 from trader.tests.test_trading_runtime import runtime, snapshot, start_runtime
 from trader.tests.test_trading_service import Clock, command
+from trader.trading.models import NotReady
 from trader.trading.service import TradingService
+from trader.trading.strategy_management import ACCOUNT
+
+
+@pytest.mark.asyncio
+async def test_postgres_managed_strategy_lifecycle_and_replaced_lease():
+    async with pg_store() as (store, pool):
+        worker, manager, control = await assemble(store)
+        try:
+            name = "ema_cross_btc"
+
+            async def submit(request):
+                await apply(manager, control, {**request, "lease_token": str(worker.lease_token)})
+
+            await submit(load(name))
+            await submit(intent(name, "ALLOCATE", 1, amount_usdt="40"))
+            await submit(intent(name, "START", 2))
+            state = await store.read(ACCOUNT)
+            row = state.control["managed_strategies"][name]
+            assert row["status"] == "RUNNING"
+            assert row["performance"]["initial_equity"] == "40"
+            assert state.books[row["book_id"]].balances["USDT"] == Decimal("40")
+            assert state.books["UNALLOCATED"].balances["USDT"] == Decimal("960")
+            await submit(intent(name, "STOP", 3))
+            stopped = await store.read(ACCOUNT)
+            assert stopped.control["managed_strategies"][name]["status"] == "STOPPED"
+            confirmed = await pool.fetchval(
+                """SELECT count(*) FROM trading_commands
+                   WHERE account_id=$1 AND kind='STRATEGY' AND status='CONFIRMED'""",
+                ACCOUNT,
+            )
+            assert confirmed == 4
+            assert not worker.exchange.placed
+
+            async def check_fence():
+                with pytest.raises(NotReady, match="EXECUTION_INSTANCE_CONFLICT"):
+                    async with manager._transaction() as stale:
+                        stale.control.clear()
+                with pytest.raises(NotReady, match="EXECUTION_INSTANCE_CONFLICT"):
+                    await worker._publish_runtime_state()
+                assert await store.read(ACCOUNT) == stopped
+
+            await pool.execute(
+                "UPDATE trading_runtime_leases SET expires_at=clock_timestamp() WHERE scope=$1",
+                worker.lease_scope,
+            )
+            await check_fence()
+            token = await store.acquire_lease(worker.lease_scope, "replacement")
+            assert token != worker.lease_token
+            await check_fence()
+            for identity in (("replacement", worker.lease_token), (worker.owner, token)):
+                with pytest.raises(NotReady, match="EXECUTION_INSTANCE_CONFLICT"):
+                    async with store.transaction(ACCOUNT, lease=identity):
+                        pytest.fail("stale worker reached the write boundary")
+            assert await store.read(ACCOUNT) == stopped
+        finally:
+            await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_postgres_same_owner_acquisition_is_exclusive_and_never_recycles_a_token():
+    async with pg_store() as (store, pool):
+        scope = f"trading:{ACCOUNT}"
+        owner = "same-worker"
+        tokens = await asyncio.gather(*(store.acquire_lease(scope, owner) for _ in range(4)))
+        assert tokens.count(None) == 3
+        original = next(token for token in tokens if token is not None)
+        assert await store.renew_lease(scope, owner, original)
+        await pool.execute(
+            "UPDATE trading_runtime_leases SET expires_at=clock_timestamp() WHERE scope=$1",
+            scope,
+        )
+        after_expiry = await store.acquire_lease(scope, owner)
+        assert after_expiry is not None and after_expiry > original
+        await store.release_lease(scope, owner, after_expiry)
+        after_release = await store.acquire_lease(scope, owner)
+        assert after_release is not None and after_release > after_expiry
+        for stale in (original, after_expiry):
+            assert not await store.renew_lease(scope, owner, stale)
+            with pytest.raises(NotReady, match="EXECUTION_INSTANCE_CONFLICT"):
+                async with store.transaction(ACCOUNT, lease=(owner, stale)):
+                    pytest.fail("stale lease reached the account")
+            await store.release_lease(scope, owner, stale)
+        assert await store.renew_lease(scope, owner, after_release)
+        assert await pool.fetchval("SELECT count(*) FROM trading_accounts") == 0
 
 
 @pytest.mark.asyncio

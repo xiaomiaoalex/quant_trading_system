@@ -27,7 +27,7 @@ from trader.trading.models import (
     ReconcileSnapshot,
 )
 from trader.trading.risk import RiskPolicy
-from trader.trading.service import TradingService
+from trader.trading.service import PlaceNotSent, TradingService
 
 logger = logging.getLogger(__name__)
 
@@ -65,10 +65,10 @@ class _OwnedExchange:
         self.runtime = runtime
 
     async def place_order(self, command: PlaceOrderCommand, cl_ord_id: str) -> ExchangeOrderResult:
-        await self.runtime.require_ownership(command.account_id)
-        # New risk is gated by fresh DR evidence at the IO boundary; cancels
-        # remain available because they only reduce exposure.
-        await self.runtime.require_trading_ready()
+        try:
+            await self.runtime.placement_lease(command.account_id)
+        except NotReady as exc:
+            raise PlaceNotSent(str(exc)) from exc
         if not self.runtime.symbol_allowed(command.symbol):
             return ExchangeOrderResult(
                 ExchangeOutcome.REJECTED, reason="SYMBOL_NOT_IN_COVERAGE_SCOPE"
@@ -152,12 +152,14 @@ class TradingRuntime:
         self._stopping = False
         self.command_interval_seconds = command_interval_seconds
         self.reconnect_callback = reconnect_callback
+        self._startup_lock = asyncio.Lock()
         self._alignment_lock = asyncio.Lock()
         self.private_session_factory = private_session_factory
         self.require_private_session = require_private_session
         self.private_session = None
         self._private_started = False
         self.strategy_runner = None
+        self.strategy_manager_id: str | None = None
         self.strategy_config_identity: dict[str, Any] | None = None
         self.execution_environment: str | None = None
         self.deployment_role: str | None = None
@@ -170,6 +172,12 @@ class TradingRuntime:
         self.dr_gate = dr_gate
 
     async def start(self) -> bool:
+        async with self._startup_lock:
+            if self.started and self.lease_token is not None:
+                return (await self.readiness())["ready"]
+            return await self._start_unowned()
+
+    async def _start_unowned(self) -> bool:
         self.stages.append("storage")
         try:
             await self.store.initialize()
@@ -184,6 +192,7 @@ class TradingRuntime:
             exchange=_OwnedExchange(self),
             policy=self.policy,
             clock=self.clock,
+            placement_gate=self.placement_lease,
         )
 
         self.stages.append("adapter")
@@ -439,6 +448,13 @@ class TradingRuntime:
             raise NotReady("SYMBOL_NOT_IN_COVERAGE_SCOPE")
         return await self.service.place(command, actor=actor)
 
+    async def placement_lease(self, account_id: str) -> tuple[str, int]:
+        await self.require_ownership(account_id)
+        await self.require_trading_ready()
+        if self.lease_token is None:
+            raise NotReady("EXECUTION_INSTANCE_CONFLICT")
+        return self.owner, self.lease_token
+
     async def require_ownership(self, account_id: str) -> None:
         """Check current storage ownership; an in-memory ready flag is insufficient."""
         if account_id != self.account_id:
@@ -554,7 +570,11 @@ class TradingRuntime:
         strategy = self._strategy_metadata()
         if strategy is not None:
             runtime_state["strategy"] = strategy
-        async with self.store.transaction(self.account_id) as state:
+        if self.strategy_manager_id:
+            runtime_state["strategy_manager"] = self.strategy_manager_id
+        async with self.store.transaction(
+            self.account_id, lease=(self.owner, self.lease_token)
+        ) as state:
             state.control["runtime"] = runtime_state
 
     async def block(self, reason: str) -> None:
@@ -716,20 +736,23 @@ class TradingRuntime:
         while not self._stopping:
             await asyncio.sleep(self.lease_retry_interval_seconds)
             if self.lease_token is None:
-                token = await self.store.acquire_lease(
-                    self.lease_scope, self.owner, self.lease_seconds
-                )
-                if token is None:
-                    continue
-                logger.info("Execution lease acquired; completing startup")
-                self.lease_token = token
-                self.started = True
-                self.last_reasons = [
-                    reason
-                    for reason in self.last_reasons
-                    if reason != "EXECUTION_INSTANCE_CONFLICT"
-                ]
-                await self._complete_startup()
+                async with self._startup_lock:
+                    if self._stopping or self.lease_token is not None:
+                        continue
+                    token = await self.store.acquire_lease(
+                        self.lease_scope, self.owner, self.lease_seconds
+                    )
+                    if token is None:
+                        continue
+                    logger.info("Execution lease acquired; completing startup")
+                    self.lease_token = token
+                    self.started = True
+                    self.last_reasons = [
+                        reason
+                        for reason in self.last_reasons
+                        if reason != "EXECUTION_INSTANCE_CONFLICT"
+                    ]
+                    await self._complete_startup()
                 continue
             if not await self.store.renew_lease(
                 self.lease_scope, self.owner, self.lease_token, self.lease_seconds

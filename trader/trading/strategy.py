@@ -38,6 +38,7 @@ from trader.trading.models import (
     json_value,
 )
 from trader.trading.order_spec import PRICE_SOURCE_MARKET_CLOSED_BAR, build_order_spec
+from trader.trading.risk import RiskRejected, managed_sell_quantity
 
 if TYPE_CHECKING:
     from trader.trading.runtime import TradingRuntime
@@ -175,6 +176,7 @@ class UnifiedStrategyRunner:
         self.warmup_source = warmup_source
         self._on_block = on_block
         self._observations = 0
+        self.last_signal: str | None = None
         self._symbol_observations: dict[str, int] = {}
         # Replayed duplicate bars must never inflate the warm-up count, and a
         # late older bar must never be fed after a newer one for that symbol.
@@ -428,6 +430,7 @@ class UnifiedStrategyRunner:
         observation_key = window["bar_id"]
         open_ms = window["open_ms"]
         async with self._lock:
+            self.last_signal = None
             # Accepted decisions survive runner/process restart. Returning the
             # existing command never re-invokes a stateful plugin or venue IO.
             if self.runtime.service is not None:
@@ -481,6 +484,7 @@ class UnifiedStrategyRunner:
                 return None
             if signal is None:
                 return None
+            self.last_signal = str(getattr(signal.signal_type, "value", signal.signal_type))
             if signal.symbol != data.symbol:
                 raise TradingError("STRATEGY_SIGNAL_INSTRUMENT_MISMATCH")
             # The signal was produced by a closed bar (enforced above), so the
@@ -546,13 +550,26 @@ class UnifiedStrategyRunner:
         if signal.symbol not in self.instruments:
             raise TradingError("UNKNOWN_STRATEGY_INSTRUMENT")
         base, quote = self.instruments[signal.symbol]
+        quantity = signal.quantity
+        if side == "SELL" and getattr(self.runtime, "strategy_manager_id", None):
+            state = await self.runtime.store.read(self.runtime.account_id)
+            row = state.control.get("managed_strategies", {}).get(self.strategy_id)
+            if (
+                not row
+                or row.get("deployment_id") != self.deployment_id
+                or row.get("book_id") != self.book_id
+                or quantity != Decimal(row["order_qty"])
+                or self.book_id not in state.books
+            ):
+                raise RiskRejected("MANAGED_STRATEGY_ORDER_MISMATCH")
+            quantity = managed_sell_quantity(state.books[self.book_id], quantity)
         # The strategy declares the order type explicitly on the Signal; the
         # metadata dict is context, never an order-spec source.
         spec = build_order_spec(
             symbol=signal.symbol,
             side=side,
             order_type=signal.order_type,
-            qty=signal.quantity,
+            qty=quantity,
             limit_price=signal.price,
             reference_price=reference_price,
             reference_price_source=reference_price_source,
