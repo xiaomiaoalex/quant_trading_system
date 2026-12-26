@@ -2753,6 +2753,8 @@ FeatureStore 严格模式（`FeatureStore(strict=True)`）：
   在事务内校验，失败即整体回滚。
 - 同一订单的账户层 `state.holds[cl_ord_id]` 与 book 层 `books[book_id].holds[cl_ord_id]` 在同一事务内创建、
   按成交比例释放、在撤单/拒绝/终态时一起释放；任一层失败都回滚整个账户事务。
+  对 `QUEUED` 下单，发送前和恢复时均须核对两层预约。缺层、资产或金额不一致时保留原证据，
+  记录 `ORDER_HOLD_UNRECONSTRUCTED` 并阻断发单，不得用风控重算的预约掩盖缺失。
 - 归属不明的成交/订单不猜测策略：事实按 `UNALLOCATED` 记账以保持守恒，同时持久化
   `BOOK_ATTRIBUTION_UNKNOWN` 未决项并阻断新增风险；只有带逐单证据的 `RESOLVE` 才能解除。
 - 报价结算的市价买入按累计报价支出记账：超出 `qty * price` 的成交被拒
@@ -2903,6 +2905,8 @@ Binance 字段 `clientOrderId`、`orderId`、`executedQty` 只能在 `trader/ada
 - Trading Runtime 进程：唯一账户执行实例；PostgreSQL `trading_runtime_leases` 租约防止双启动；启动顺序为存储 → 账本/风控/OMS → Adapter → 恢复对账 → 交易就绪 → 策略。
   有效租约只能凭原 owner 和 token 续租，同名实例不能重复获取。重新获取使用新的数据库完整事务 ID，
   不复用已释放或过期的 token；策略入队、消费、运行观察发布和发单准入在账户事务内校验租约。
+  后台接管与显式启动串行；同一实例已持有租约时再次调用 `start()` 只复核当前就绪性，
+  不重复创建服务、申请新租约、对账或重放队列。
 - Research Worker 进程：`research.backtest_jobs` 租约 + fencing token；失败全量重跑；旧租约不得发布结果。
 - 进程间只通过 PostgreSQL 表协调，不引入消息中间件。
 
@@ -3302,7 +3306,9 @@ warmup_source=None, on_block=None)`
 - `risk.risk_policy_from_env()` 从 `QTS_RISK_POLICY_JSON` 读取 `RiskPolicy` 字段，
   `QTS_FEE_RATE` 提供费率；未知字段/非法值拒绝。Control 与 Execution 都使用该显式配置；
   Execution 在 `resume_queued` 发送 QUEUED PLACE 前用自身 policy 复检（临时移除该订单自身预约）：
-  `RiskRejected` 标记命令 FAILED、订单 REJECTED 且释放两层预约；`NotReady` 保持 QUEUED 等待重试。
+  `RiskRejected` 标记命令 FAILED、订单 REJECTED 且释放两层预约。策略决策若在复检时
+  `NotReady` 则拒绝本次未发送订单；非受管委托的临时风控未就绪保留 QUEUED。
+  最后发送边界确认未发生交易所 IO 的准入失败才可拒绝并解冻；不确定的发送结果保留预约并查证。
   旧 `RiskService` 不再参与新栈准入判断。
 
 **验收证据**

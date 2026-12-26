@@ -1205,6 +1205,8 @@ def test_merged_demo_compose_routes_alerting_to_external_endpoints(tmp_path):
             [
                 "QTS_COMPOSE_PROJECT=qts_parentfix_render",
                 "QTS_ORIGIN=http://127.0.0.1:18091",
+                "QTS_SYMBOLS=BTCUSDT",
+                'QTS_INSTRUMENTS={"BTCUSDT":["BTC","USDT"]}',
                 f"QTS_RUNTIME_DIGEST={DIGEST}",
                 f"QTS_DEMO_UI_IMAGE=ghcr.io/example/qts-ui@sha256:{'e' * 64}",
                 f"QTS_RELEASE_IMAGE={IMAGE}",
@@ -1245,6 +1247,8 @@ def test_merged_demo_compose_routes_alerting_to_external_endpoints(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     config = json.loads(result.stdout)
+    execution = config["services"]["execution"]["environment"]
+    assert json.loads(execution["QTS_INSTRUMENTS"]) == {"BTCUSDT": ["BTC", "USDT"]}
     for service in ("control", "execution"):
         service_env = config["services"][service]["environment"]
         assert service_env["QTS_ALERT_WEBHOOK_URL"] == EXTERNAL_WEBHOOK

@@ -1383,6 +1383,38 @@ def split_services(exchange=None, store=None):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["book", "account", "both", "amount"])
+async def test_queued_place_with_broken_reservations_stays_blocked_through_recovery(damage):
+    exchange = FakeExchange()
+    control, execution = split_services(exchange)
+    await bootstrap(execution)
+    receipt = await control.place(command())
+    order_id = receipt.cl_ord_id
+    assert receipt.status == "QUEUED"
+    async with execution.store.transaction("acct") as state:
+        if damage in {"book", "both"}:
+            del state.books[TEST_BOOK].holds[order_id]
+        if damage in {"account", "both"}:
+            del state.holds[order_id]
+        if damage == "amount":
+            state.books[TEST_BOOK].holds[order_id].amount -= Decimal("0.01")
+    before = await execution.store.read("acct")
+    for generation in (1, 2):
+        if generation == 2:
+            execution.clock.now += 1
+            await bootstrap(execution, generation=2, checked=execution.clock())
+        assert not await execution.resume_queued("acct")
+        assert not exchange.placed
+        view = await execution.risk_view("acct")
+        assert not view.ready and "ORDER_HOLD_UNRECONSTRUCTED" in view.reasons
+        state = await execution.store.read("acct")
+        assert state.commands["cmd-1"].status == "QUEUED"
+        assert state.orders[order_id].status == "PENDING_ACCEPTANCE"
+        assert state.holds == before.holds
+        assert state.books[TEST_BOOK].holds == before.books[TEST_BOOK].holds
+
+
+@pytest.mark.asyncio
 async def test_deferred_reason_control_commands_resume_across_the_split_topology():
     control, execution = split_services()
     await bootstrap(execution)

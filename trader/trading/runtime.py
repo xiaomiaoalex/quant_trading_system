@@ -152,6 +152,7 @@ class TradingRuntime:
         self._stopping = False
         self.command_interval_seconds = command_interval_seconds
         self.reconnect_callback = reconnect_callback
+        self._startup_lock = asyncio.Lock()
         self._alignment_lock = asyncio.Lock()
         self.private_session_factory = private_session_factory
         self.require_private_session = require_private_session
@@ -171,6 +172,12 @@ class TradingRuntime:
         self.dr_gate = dr_gate
 
     async def start(self) -> bool:
+        async with self._startup_lock:
+            if self.started and self.lease_token is not None:
+                return (await self.readiness())["ready"]
+            return await self._start_unowned()
+
+    async def _start_unowned(self) -> bool:
         self.stages.append("storage")
         try:
             await self.store.initialize()
@@ -729,20 +736,23 @@ class TradingRuntime:
         while not self._stopping:
             await asyncio.sleep(self.lease_retry_interval_seconds)
             if self.lease_token is None:
-                token = await self.store.acquire_lease(
-                    self.lease_scope, self.owner, self.lease_seconds
-                )
-                if token is None:
-                    continue
-                logger.info("Execution lease acquired; completing startup")
-                self.lease_token = token
-                self.started = True
-                self.last_reasons = [
-                    reason
-                    for reason in self.last_reasons
-                    if reason != "EXECUTION_INSTANCE_CONFLICT"
-                ]
-                await self._complete_startup()
+                async with self._startup_lock:
+                    if self._stopping or self.lease_token is not None:
+                        continue
+                    token = await self.store.acquire_lease(
+                        self.lease_scope, self.owner, self.lease_seconds
+                    )
+                    if token is None:
+                        continue
+                    logger.info("Execution lease acquired; completing startup")
+                    self.lease_token = token
+                    self.started = True
+                    self.last_reasons = [
+                        reason
+                        for reason in self.last_reasons
+                        if reason != "EXECUTION_INSTANCE_CONFLICT"
+                    ]
+                    await self._complete_startup()
                 continue
             if not await self.store.renew_lease(
                 self.lease_scope, self.owner, self.lease_token, self.lease_seconds

@@ -380,6 +380,51 @@ async def test_runtime_retries_the_execution_lease_until_the_stale_owner_expires
 
 
 @pytest.mark.asyncio
+async def test_repeated_start_after_background_takeover_keeps_the_current_execution():
+    store = MemoryTradingStore()
+    worker = runtime(store, snap=snapshot())
+    worker.lease_retry_interval_seconds = 0.01
+    await store.acquire_lease(worker.lease_scope, "previous-owner")
+    recovered = asyncio.Event()
+
+    async def provider(account_id):
+        recovered.set()
+        return snapshot(account_id)
+
+    worker.snapshot_provider = provider
+    try:
+        assert not await worker.start()
+        service = worker.service
+        store.expire_lease(worker.lease_scope)
+        await asyncio.wait_for(recovered.wait(), timeout=2)
+        token = worker.lease_token
+        assert token is not None
+        assert await worker.start()
+        assert worker.service is service
+        assert worker.lease_token == token
+        assert worker.stages.count("reconcile") == 1
+        assert worker.stages.count("resume_queued") == 1
+        assert not worker.exchange.placed
+    finally:
+        await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_repeated_start_must_not_replace_an_expired_lease_or_trust_cached_readiness():
+    worker = runtime(snap=snapshot())
+    try:
+        assert await worker.start()
+        worker.store.expire_lease(worker.lease_scope)
+        assert not await worker.start()
+        assert worker.lease_token is None
+        assert not worker.strategy_start_allowed
+        assert worker.last_reasons == ["EXECUTION_INSTANCE_CONFLICT"]
+        assert worker.stages.count("reconcile") == 1
+    finally:
+        await worker.stop()
+
+
+@pytest.mark.asyncio
 async def test_expired_execution_lease_blocks_sends_before_background_renewal():
     rt = runtime(snap=snapshot())
     assert await start_runtime(rt)

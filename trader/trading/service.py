@@ -621,6 +621,22 @@ class TradingService:
         )
         self._refresh_status(state)
 
+    def _queued_holds_intact(self, state: AccountState, order: OrderAggregate) -> bool:
+        command = order.command
+        book = state.books.get(command.book_id)
+        hold = state.holds.get(order.cl_ord_id)
+        if (
+            hold is not None
+            and hold.asset == (command.quote_asset if command.side == "BUY" else command.base_asset)
+            and hold.amount.is_finite()
+            and hold.amount > 0
+            and book is not None
+            and book.holds.get(order.cl_ord_id) == hold
+        ):
+            return True
+        self._add_unresolved(state, "ORDER_HOLD_UNRECONSTRUCTED", {"cl_ord_id": order.cl_ord_id})
+        return False
+
     async def _admit_queued_place(
         self, account_id: str, command_id: str, *, sending: bool = False
     ) -> bool:
@@ -645,6 +661,9 @@ class TradingService:
             if order is None:
                 record.status = "FAILED"
                 record.error = "QUEUED_ORDER_MISSING"
+                self._refresh_status(state)
+                return False
+            if not self._queued_holds_intact(state, order):
                 self._refresh_status(state)
                 return False
             managed = any(
@@ -687,8 +706,10 @@ class TradingService:
                 self._refresh_status(state)
                 return False
             state.holds[order.cl_ord_id] = hold
-            if book is not None:
-                book.holds[order.cl_ord_id] = Hold(hold.asset, hold.amount)
+            book_ledger.reserve_book_hold(state, order.command.book_id, order.cl_ord_id, hold)
+            if not self._queued_holds_intact(state, order):
+                self._refresh_status(state)
+                return False
             if sending:
                 record.status = "SENDING"
             self._refresh_status(state)
@@ -2461,6 +2482,11 @@ class TradingService:
         blocked = False
         for cl_ord_id, order in state.orders.items():
             if order.status in NON_EXPOSURE_TERMINAL:
+                continue
+            record = state.commands.get(order.command.command_id)
+            if record is not None and record.kind == "PLACE" and record.status == "QUEUED":
+                if not self._queued_holds_intact(state, order):
+                    blocked = True
                 continue
             quote_buy = order.is_quote_settled_market_buy()
             if (
