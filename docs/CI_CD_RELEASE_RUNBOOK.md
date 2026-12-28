@@ -59,7 +59,12 @@ digest 重启。历史 Demo/Demo 观察证据绑定当时的 commit + digest，�
    及对应的 `bootstrap.env` / `activate.env` / `upgrade.env`（属主为部署用户，600，不是符号链接）。
    参照 `deploy/demo.env.example`，逐行纯文本 `KEY=value`，不要加引号或通过 Shell source。
    设 `QTS_DEMO_REPOSITORY=OWNER/REPO`、`QTS_COMPOSE_PROJECT=qts_demo`、`QTS_ACCOUNT_ID=binance_spot_demo`。
-   release 身份、镜像、模式由已核验的 manifest 和批准记录注入；无需在主机放 GitHub API 令牌。
+   `QTS_POSTGRES_IMAGE` 默认使用 Docker Hub 的 `postgres:16@sha256:<64 位小写十六进制>`。
+   Docker Hub 超时时，可手动改用 Amazon ECR Public 官方 Docker Library 的唯一获准引用（与模板默认值同摘要）：
+   `QTS_POSTGRES_IMAGE=public.ecr.aws/docker/library/postgres:16@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a`。
+   `bootstrap.env` 和 `activate.env` 必须使用同一完整引用，激活时按原文核对运行中的 PG 镜像。
+   不自动切源，不接受其他镜像站、其他 ECR 摘要或未固定摘要的标签；仍须按原流程审批、拉取和预检。
+   release 身份、runtime/UI 镜像、模式由已核验的 manifest 和批准记录注入；无需在主机放 GitHub API 令牌。
    私有 GHCR 包仍需由操作员给 Docker 配置只读拉取权限。不得把凭据写入参数、聊天或日志。
 3. 在 `main` 上手动运行 Deploy Demo，传 build run ID、完整 `image`、commit、release ID、模式。
    先 dry-run。实际请求另设 `dry_run=false` 和 `confirm_deploy=true`，本人在 GitHub

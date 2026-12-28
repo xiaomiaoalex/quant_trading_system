@@ -29,6 +29,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}$")
+ECR_POSTGRES_IMAGE = (
+    "public.ecr.aws/docker/library/postgres:16@sha256:"
+    "5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a"
+)
 DEFAULT_PASSWORDS = {"trader_pwd", "postgres", "password", "changeme", "secret"}
 INTERNAL_ALERT_HOSTS = {"alert-sink", "localhost", "127.0.0.1", "::1"}
 
@@ -125,7 +129,7 @@ def _check_demo_settings(
         "QTS_COMPOSE_PROJECT": r"qts_demo(?:_[a-z0-9][a-z0-9_-]{0,40})?",
         "QTS_USERNAME": r"[\w.-]+",
         "QTS_PASSWORD_HASH": r"scrypt\$[0-9a-f]{32}\$[0-9a-f]{128}",
-        "QTS_POSTGRES_IMAGE": r"postgres:16@sha256:[0-9a-f]{64}",
+        "QTS_POSTGRES_IMAGE": r"postgres:16@sha256:[0-9a-f]{64}|" + re.escape(ECR_POSTGRES_IMAGE),
     }.items():
         value = environ.get(key, "")
         require(
