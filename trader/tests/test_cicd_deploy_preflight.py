@@ -15,6 +15,8 @@ from scripts.deploy_preflight import evaluate
 NOW_MS = 1_800_000_000_000
 RELEASE_DIGEST = "sha256:" + "a" * 64
 PREVIOUS_DIGEST = "sha256:" + "b" * 64
+POSTGRES_PIN = "postgres:16@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a"
+ECR_POSTGRES_IMAGE = f"public.ecr.aws/docker/library/{POSTGRES_PIN}"
 COMMIT = "c6fe450260eeb59d46c9caee591fb1625510b443"
 SECRET_MARKER = "SUPER-SECRET-VALUE-MUST-NOT-LEAK"
 
@@ -364,6 +366,44 @@ def _console_release(files, mode="bootstrap"):
     if mode != "upgrade":
         env.pop("QTS_PREVIOUS_IMAGE_DIGEST")
     return env, manifest
+
+
+@pytest.mark.parametrize("mode", ["bootstrap", "activate", "upgrade"])
+def test_protected_postgres_accepts_exact_ecr_pin_without_relaxing_gates(mode, evidence_files):
+    env, manifest = _console_release(evidence_files, mode)
+    env["QTS_POSTGRES_IMAGE"] = ECR_POSTGRES_IMAGE
+    report = evaluate(env, release_manifest=manifest, host_evidence=False)
+    assert report.ok, report.errors
+    env.update(QTS_DR_REQUIRED="0", QTS_EXTERNAL_ALERT_WEBHOOK_URL="")
+    blocked = evaluate(env, release_manifest=manifest, host_evidence=False)
+    assert {"DR_REQUIRED_NOT_ENABLED", "EXTERNAL_ALERT_MISSING"} <= _codes(blocked)
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        "public.ecr.aws/docker/library/postgres:16",
+        "public.ecr.aws/docker/library/postgres:16@" + PREVIOUS_DIGEST,
+        ECR_POSTGRES_IMAGE.replace(":16@", ":latest@"),
+        ECR_POSTGRES_IMAGE.replace("docker/library/", "library/"),
+        f"public-ecr-aws/docker/library/{POSTGRES_PIN}",
+        f"public.ecr.aws.example.org/docker/library/{POSTGRES_PIN}",
+        f"mirror.example.org/{POSTGRES_PIN}",
+        ECR_POSTGRES_IMAGE + "0",
+        " " + ECR_POSTGRES_IMAGE,
+        POSTGRES_PIN[:-1],
+        POSTGRES_PIN + "0",
+        "postgres:16@sha256:" + "A" * 64,
+        "postgres:17@" + PREVIOUS_DIGEST,
+    ],
+)
+def test_protected_postgres_rejects_unapproved_references(image, evidence_files):
+    env, manifest = _console_release(evidence_files)
+    env["QTS_POSTGRES_IMAGE"] = image
+    report = evaluate(env, release_manifest=manifest, host_evidence=False)
+    assert [(issue.key, issue.code) for issue in report.errors] == [
+        ("QTS_POSTGRES_IMAGE", "DEMO_SETTING_INVALID")
+    ]
 
 
 def test_bootstrap_keeps_dr_enabled_but_never_assembles_execution(evidence_files):

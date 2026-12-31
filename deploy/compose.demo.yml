@@ -40,7 +40,7 @@ x-demo-app: &demo-app
 
 services:
   postgres:
-    image: ${QTS_POSTGRES_IMAGE:?QTS_POSTGRES_IMAGE must be postgres:16@sha256:<64 hex>}
+    image: ${QTS_POSTGRES_IMAGE:?QTS_POSTGRES_IMAGE must be postgres:16@sha256:<64 hex> or the exact ECR Public pin in deploy/demo.env.example}
     healthcheck:
       test: ["CMD-SHELL", "PGPASSWORD=\"$$POSTGRES_PASSWORD\" psql -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -c 'SELECT 1' >/dev/null"]
     ports: !override
