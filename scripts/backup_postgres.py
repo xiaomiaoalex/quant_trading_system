@@ -58,9 +58,6 @@ async def run(args) -> dict:
         off_host_attested=args.off_host_attested,
         attested_by=args.attested_by,
         target_kind=args.target_kind,
-        transport=args.transport,
-        remote_host=args.remote_host,
-        ssh_host_key_verified=args.ssh_host_key_verified,
     )
     runner = (
         ContainerPgDumpRunner(

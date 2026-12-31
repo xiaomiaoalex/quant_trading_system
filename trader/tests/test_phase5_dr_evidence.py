@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import sys
+from unittest.mock import AsyncMock
+
+import pytest
 
 from trader.ops.dr_evidence import (
     DR_BACKUP_STALE,
@@ -182,3 +186,41 @@ def test_missing_restore_checks_keeps_the_gate_non_ready():
     result = evaluate_dr_evidence(evidence, now_ms=NOW_MS)
     assert result.ready is False
     assert DR_RESTORE_FACTS_UNVERIFIED in result.reasons
+
+
+@pytest.mark.parametrize("mode", ["--loop", "--once"])
+def test_backup_main_uses_direct_s3_defaults(mode, monkeypatch, tmp_path, capsys):
+    from scripts import backup_postgres
+
+    monkeypatch.setenv("POSTGRES_CONNECTION_STRING", "postgresql://db.invalid/test")
+    monkeypatch.setenv("QTS_S3_ENDPOINT_URL", "https://backup.invalid")
+    monkeypatch.setenv("QTS_S3_BUCKET", "test-backups")
+    monkeypatch.setenv("QTS_S3_PREFIX", "test/")
+    monkeypatch.setenv("QTS_S3_REGION", "us-east-1")
+    monkeypatch.setenv("QTS_S3_ACCESS_KEY", "fake-access")
+    monkeypatch.setenv("QTS_S3_SECRET_KEY", "fake-secret")
+    monkeypatch.setenv("QTS_BACKUP_OFF_HOST_ATTESTED", "1")
+    monkeypatch.setenv("QTS_BACKUP_ATTESTED_BY", "test-operator")
+    monkeypatch.setenv("QTS_BACKUP_TARGET_KIND", "s3_compatible")
+    monkeypatch.setattr(sys, "argv", ["backup_postgres.py", mode, "--output-dir", str(tmp_path)])
+    record = {"status": "succeeded"}
+    loop = AsyncMock(return_value=[record])
+    once = AsyncMock(return_value=record)
+    monkeypatch.setattr(backup_postgres, "backup_loop", loop)
+    monkeypatch.setattr(backup_postgres, "backup_once", once)
+
+    with pytest.raises(SystemExit) as exit_info:
+        backup_postgres.main()
+
+    assert exit_info.value.code == 0
+    assert json.loads(capsys.readouterr().out)["records"] == [record]
+    selected, unused = (loop, once) if mode == "--loop" else (once, loop)
+    selected.assert_awaited_once()
+    unused.assert_not_called()
+    config = selected.await_args.args[0]
+    assert config.s3.bucket == "test-backups"
+    assert config.transport == "direct"
+    assert config.remote_host == ""
+    assert config.ssh_host_key_verified is False
+    assert config.off_host_attested is True
+    assert config.attested_by == "test-operator"
